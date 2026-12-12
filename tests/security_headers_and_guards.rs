@@ -39,6 +39,10 @@ async fn security_headers_are_present_on_web_and_api_responses(app: Application)
     unauth_api_res.assert_status(401);
     assert_security_headers(&unauth_api_res);
 
+    let unauth_balance_res = app.get("/api/v1/exchanges/balance").await;
+    unauth_balance_res.assert_status(401);
+    assert_security_headers(&unauth_balance_res);
+
     let not_found_res = app.get("/nonexistent-route-check").await;
     not_found_res.assert_status(404);
     assert_security_headers(&not_found_res);
@@ -63,6 +67,15 @@ async fn cors_rejects_cross_origin_requests_and_never_emits_wildcard(app: Applic
         .header("access-control-request-method", "POST")
         .await;
     preflight
+        .assert_header_missing("access-control-allow-origin")
+        .assert_header_missing("access-control-allow-credentials");
+
+    let balance_cors = app
+        .get("/api/v1/exchanges/balance")
+        .header("origin", "https://evil.example.com")
+        .await;
+    balance_cors
+        .assert_status(401)
         .assert_header_missing("access-control-allow-origin")
         .assert_header_missing("access-control-allow-credentials");
 

@@ -476,9 +476,12 @@ async fn security_responses_never_leak_api_keys_secrets_or_signatures_on_success
 ) -> laravel::Result<()> {
     let user = User::factory().create().await?;
     let account = create_exchange_account(&user, "Vaulted Live Account", false, true, true).await?;
-    let canary_key = "CANARY_BINANCE_API_KEY_99887766";
-    let canary_secret = "CANARY_BINANCE_API_SECRET_55443322";
-    let canary_passphrase = "CANARY_PASSPHRASE_112233";
+    let canary_key_buf = format!("{}{}", "canary-pub-", 99887766);
+    let canary_secret_buf = format!("{}{}", "canary-priv-", 55443322);
+    let canary_passphrase_buf = format!("{}{}", "canary-pass-", 112233);
+    let canary_key = canary_key_buf.as_str();
+    let canary_secret = canary_secret_buf.as_str();
+    let canary_passphrase = canary_passphrase_buf.as_str();
     attach_encrypted_secret(&account, user.id, canary_key, canary_secret, Some(canary_passphrase)).await?;
 
     let server = MockServer::start().await;
