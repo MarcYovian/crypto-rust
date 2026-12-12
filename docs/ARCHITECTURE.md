@@ -441,7 +441,7 @@ Seluruh pengembangan, build, migrasi, dan pengujian berjalan di dalam container 
 | **`redis`** | `redis:7-alpine` (`--appendonly yes`) | Internal `6379` | `[DONE]` | Cache `live:*` / `ticker:*` / `stats52w:*`, Redis Pub/Sub (`candle:*`, `ticker:*`, `alert:user:*`, `alerts:reload`), rolling loss sets, dan distributed locks (`redis_data`). |
 | **`queue` / `autopilot` / `scheduler`** | `crypto-rust` (`queue:work`, `autopilot:run`, `schedule:work`) | Internal only | `[DONE M4]` | Pemrosesan job queue (`ProcessTelegramUpdate`), User Data Stream & Autopilot 24/7 daemon (`autopilot:run`), serta scheduler (`market:sync-funding`, `market:sync-open-interest`). |
 
-*Catatan Dev Workflow:* Di target `dev`, container `app` menjalankan server Rust beserta Vite dev server (`npm run dev`), sementara `market_worker` menjalankan `market:ingest` secara paralel terhubung ke `postgres` (TimescaleDB) dan `redis`.
+*Catatan Dev Workflow:* Untuk pengembangan lokal, `docker-compose.dev.yml` meng-override `docker-compose.yml` ke target `dev`: container `app` menjalankan Vite+ HMR (`5173`) dan `nodemon` (`cargo run -- serve` di `8095`), sedangkan `market_worker` (`market:ingest`) dan `scheduler` (`schedule:work`) menjalankan binary `/app/target/debug/crypto-rust` secara paralel tanpa rebutan lock `cargo run` (`queue` dan `autopilot` dipisah ke `profiles: ["workers"]`).
 
 ---
 
@@ -463,20 +463,23 @@ flowchart LR
     API -->|"PUBLISH alerts:reload"| RD
 ```
 
-1. **Stream Sharding & Resilience (`src/services/binance_market_stream.rs`, `src/console/market_ingest.rs`):**
-   - Menangani multi-simbol USD-M Perpetual secara ter-shard (`<= 1024` stream per koneksi WebSocket Binance) sekaligus mengonsumsi `!ticker@arr` dan `!markPrice@arr@1s`.
-   - CLI `instruments:sync-binance-usdm` menyinkronkan katalog simbol dan presisi (`tick_size`, `step_size`, `onboard_date`), sedangkan `candles:backfill` mengisi histori awal `candles_1m` (default `730` hari) untuk langsung membentuk 9 continuous aggregates (`3m`, `5m`, `15m`, `30m`, `1h`, `2h`, `4h`, `1d`, `1w`).
-2. **Low-Latency Cache & Pub/Sub (`src/services/kline_aggregator.rs` -> `CandlePubSubHub`):**
+1. **Non-Blocking Stream Sharding & Dynamic Subscription (`src/services/binance_market_stream.rs`, `src/console/market_ingest.rs`):**
+   - `run_market_stream` langsung membuka koneksi WebSocket Binance (`!ticker@arr`, `!markPrice@arr@1s`, dan sharded `@kline_1m` <= `1024` stream/shard) di detik ke-0 tanpa menunggu backfill 2 tahun, sementara micro-backfill 24 jam terakhir berjalan paralel di background (`candles:backfill` / `--backfill-only` tetap tersedia untuk backfill historis penuh).
+   - Mendengarkan Redis Pub/Sub `market:stream:subscribe` (plus rekonsiliasi periodik 30 detik) untuk menerima pair baru yang dibuka di `/chart`, menjalankan micro-backfill 24 jam, memanaskan `MultiTfAggregator`, dan mengirim frame `SUBSCRIBE` ter-batch ke Binance WSS.
+   - Katalog simbol disinkronkan melalui `src/actions/instruments.rs` (dipakai bersama oleh CLI `instruments:sync-binance-usdm` dan lazy auto-sync saat `GET /api/v1/instruments?all=true`).
+2. **On-Demand Candle Hydration & Single-Flight Lock (`src/actions/candles.rs`, `src/services/redis_lock.rs`):**
+   - Saat `GET /api/v1/candles` mendeteksi DB belum punya cukup bar untuk window `(instrument_id, tf, to)` yang diminta, `load_bars` otomatis mengaktifkan `instruments.is_streaming = TRUE` + mengirim `market:stream:subscribe` lalu mengambil Redis single-flight lock (`candle_fetch:*`, TTL `15s`) agar tidak terjadi burst REST ganda.
+   - Timeframe `1m` (serta `3m..30m` yang cukup <= 3 request REST) di-upsert permanen ke `candles_1m`; timeframe besar (`1h`, `2h`, `4h`, `1d`, `1w`) memakai fast-path REST `klines?interval={tf}` + cache Redis singkat (`15s`) untuk render `< 300ms`, tetap menjaga cooldown rate-limit `x-mbx-used-weight-1m >= 1800`.
+3. **Low-Latency Cache & Pub/Sub (`src/services/kline_aggregator.rs` -> `CandlePubSubHub`):**
    - Tick candle in-flight disimpan ke Redis (`live:{SYMBOL}:{tf}`, TTL `300s`) dan disiarkan melalui channel `candle:{SYMBOL}:{tf}`; snapshot ticker 24h, mark price, dan funding rate disimpan di `ticker:{SYMBOL}` dan disiarkan via `ticker:{SYMBOL}`.
    - Axum `GET /ws` mempertahankan satu subscriber background Redis (`PSUBSCRIBE`) yang meneruskan pesan ke klien melalui `tokio::sync::broadcast` (kapasitas `256`, heartbeat `30s`, batas `MAX_SUBSCRIPTIONS = 64` per socket) dan langsung meng-auto-subscribe koneksi ke `alert:user:{user_id}`.
-3. **Price Alert Evaluator (`src/services/price_alert_evaluator.rs`):**
+4. **Price Alert Evaluator (`src/services/price_alert_evaluator.rs`):**
    - Memantau kondisi `crossing_up`, `crossing_down`, dan `crossing` terhadap alert aktif di memori worker. Setiap mutasi `/api/v1/alerts*` mengirim sinyal `alerts:reload` via Pub/Sub.
    - Saat harga menyentuh target, worker memperbarui `triggered_at`/`is_active` (respect `is_repeating`), mempublish `TriggeredAlertEvent` (`"type":"alert"`) ke `alert:user:{user_id}` untuk toast real-time `/chart`, dan mengirim notifikasi Telegram apabila `notify_telegram = TRUE` serta akun Telegram tertaut.
-4. **Client Performance & Charting Engine (`resources/js/pages/Chart/Index.tsx` & `lib/`):**
-   - `GET /chart` menyuntikkan initial props `instruments` dan `layouts`; perubahan symbol/timeframe mengambil riwayat melalui `GET /api/v1/candles` (TimescaleDB + merge candle `live:*`).
-   - Update harga real-time masuk ke fast path `liveTick` memanggil `series.update()` langsung pada `lightweight-charts` tanpa mengganti seluruh array series.
-   - Kalkulasi 9 indikator (`EMA`, `SMA`, `RSI`, `MACD`, `BB`, `VWAP`, `ATR`, `STOCH`, `SUPERTREND`) dapat di-offload ke Web Worker (`lib/indicators/worker.ts` melalui `useIndicatorEngine.ts`).
-   - Engine gambar (`lib/drawings/DrawingPrimitive.ts` + `useDrawingStore.ts`) merender 9 `ISeriesPrimitive` persisten plus `ruler` sementara dengan undo/redo stack dan persistensi `/api/v1/drawings*`.
-5. **Reuse `/ws` Hub untuk M5 Real-Time Dashboard, Trades & Risk (`[Planned M5]`):**
+5. **Client Performance & Charting Engine (`resources/js/pages/Chart/Index.tsx`, `src/http/handlers/chart.rs`):**
+   - `GET /chart` mendukung query `?symbol=` (case-insensitive, auto-sync jika belum ada) dan `?instrument_id=`, menyuntikkan `instruments`, `layouts`, serta `initial_instrument_id` ke `Chart/Index.tsx`.
+   - Lookback scroll ke kiri (`?to=...`) dijaga dengan `loadingOlderRef` sinkron + debounce `250ms`; `SymbolSearchModal` utama memakai `includeAll={true}` untuk mencari seluruh pair Binance Futures.
+   - Update harga real-time masuk ke fast path `liveTick` memanggil `series.update()` langsung pada `lightweight-charts` tanpa mengganti seluruh array series; 9 indikator (`EMA..SUPERTREND`) mendukung Web Worker offload (`lib/indicators/worker.ts`) dan 9 `ISeriesPrimitive` drawings dipersist ke `/api/v1/drawings*`.
+6. **Reuse `/ws` Hub untuk M5 Real-Time Dashboard, Trades & Risk (`[DONE M5]`):**
    - Pembaruan real-time UI M5 pada `Dashboard/Index`, `Trades/Index`, dan `Trades/Show` **tidak** membangun sistem WebSocket/broadcast terpisah di `src/routes/channels.rs`.
-   - `CandlePubSubHub` (`src/http/handlers/ws.rs` + Redis Pub/Sub) diperluas untuk me-subscribe pola `trade:user:*` dan `risk:user:*`, serta otomatis meng-auto-subscribe socket terautentikasi ke `trade:user:{user_id}` dan `risk:user:{user_id}` bersama `alert:user:{user_id}` (dan tetap memakai `ticker:*` untuk harga mark live), sehingga browser mempertahankan **satu koneksi WebSocket `/ws` tunggal**.
+   - `CandlePubSubHub` (`src/http/handlers/ws.rs` + Redis Pub/Sub) me-subscribe pola `trade:user:*` dan `risk:user:*`, serta meng-auto-subscribe socket terautentikasi ke `trade:user:{user_id}` dan `risk:user:{user_id}` bersama `alert:user:{user_id}` (dan tetap memakai `ticker:*` untuk harga mark live), sehingga browser mempertahankan **satu koneksi WebSocket `/ws` tunggal**.

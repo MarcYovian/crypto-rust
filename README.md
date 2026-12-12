@@ -34,62 +34,58 @@ Multi-tenant crypto futures risk governance, non-custodial API vault, Telegram a
 
 ## Docker Compose Setup
 
-All development, migrations, builds, and tests run inside Docker (`docker-compose.yml`).
+Production uses `docker-compose.yml` (`target: prod`). Local development uses `docker-compose.yml` + `docker-compose.dev.yml` (`target: dev`) with live bind-mounts, Vite+ HMR (`5173`), `nodemon` auto-restart for Rust (`8095`), and pre-built debug workers (`market_worker`, `scheduler`) without Cargo lock contention.
 
-### Services
+### Services (Dev: `docker compose -f docker-compose.yml -f docker-compose.dev.yml`)
 | Service | Image / Target | Port | Purpose |
 | :--- | :--- | :--- | :--- |
-| `app` | `Dockerfile` (`dev`) | `127.0.0.1:${APP_PORT:-8095}:8000` | Axum HTTP server, Inertia v3 SPA, REST `/api/v1/*`, WebSocket `/ws` |
-| `market_worker` | `Dockerfile` (`dev`) | Internal | Long-running `cargo run -- market:ingest` Binance stream + alert evaluator |
-| `queue` | `Dockerfile` (`dev`) | Internal | `cargo run -- queue:work` Telegram update & market-data jobs |
-| `autopilot` | `Dockerfile` (`dev`) | Internal | `cargo run -- autopilot:run` mark-price scan, entry poll, 60s reconciler, user-stream supervisor |
-| `scheduler` | `Dockerfile` (`dev`) | Internal | `cargo run -- schedule:work` funding/OI sync and janitor tasks |
+| `app` | `Dockerfile` (`dev`) | `127.0.0.1:${APP_PORT:-8095}:8000`, `5173` | Vite+ HMR + `nodemon` (`cargo run -- serve`) for Inertia v3 SPA, REST `/api/v1/*`, and `/ws` |
+| `market_worker` | `Dockerfile` (`dev`) | Internal | Runs `/app/target/debug/crypto-rust market:ingest` (non-blocking Binance WS + 24h bg micro-backfill + dynamic `SUBSCRIBE` + alert evaluator) |
+| `scheduler` | `Dockerfile` (`dev`) | Internal | Runs `/app/target/debug/crypto-rust schedule:work` (`market:sync-funding` hourly, `market:sync-open-interest` every 5m) |
 | `postgres` | `timescale/timescaledb:latest-pg17` | Internal `5432` | PostgreSQL 17 + TimescaleDB hypertable & continuous aggregates |
-| `redis` | `redis:7-alpine` | Internal `6379` | Live candle/ticker cache, Pub/Sub fan-out, distributed locks, 24h loss sets |
+| `redis` | `redis:7-alpine` | Internal `6379` | Live candle/ticker cache, Pub/Sub fan-out, single-flight locks, 24h loss sets |
 
-### Quick Start
+*(Production worker services `queue` and `autopilot` are scoped to `profiles: ["workers"]` in `docker-compose.dev.yml`.)*
+
+### Quick Start (Dev)
 1. Copy `.env.example` to `.env` and configure `APP_KEY`, `DATABASE_URL`, `REDIS_URL`, `VAULT_MASTER_KEY`, and optional `TELEGRAM_BOT_TOKEN` / `TELEGRAM_WEBHOOK_SECRET`.
-2. Start the stack:
+2. Start the dev stack:
    ```bash
-   docker compose up -d --build
+   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
    ```
-3. Run migrations, sync Binance USD-M Futures instruments, and backfill historical candles:
+3. Run migrations and optional seed (`test@example.com` / `password`):
    ```bash
-   docker compose exec app cargo run -- migrate
-   docker compose exec app cargo run -- instruments:sync-binance-usdm
-   docker compose exec app cargo run -- candles:backfill --days 730
+   docker compose -f docker-compose.yml -f docker-compose.dev.yml exec app cargo run -- migrate
+   docker compose -f docker-compose.yml -f docker-compose.dev.yml exec app cargo run -- db:seed
    ```
-4. Start the local dev server with Vite hot-reload (if `app` is configured for dev watch):
-   ```bash
-   docker compose exec app npm run dev
-   ```
-5. Access the app at `http://127.0.0.1:8095` (or `${APP_PORT}`).
+4. Access the app at `http://127.0.0.1:8095` (or `${APP_PORT}`). Opening `/chart` or searching pairs (`?all=true`) automatically triggers lazy Binance pair sync and on-demand candle hydration + dynamic WS subscription.
 
 ---
 
 ## Key Commands
 
-Execute project commands inside the `app` container:
+Execute project commands inside the `app` container (`docker compose -f docker-compose.yml -f docker-compose.dev.yml exec app ...`):
 
 ```bash
-# Database migrations
-docker compose exec app cargo run -- migrate
+# Database migrations & seed
+docker compose -f docker-compose.yml -f docker-compose.dev.yml exec app cargo run -- migrate
+docker compose -f docker-compose.yml -f docker-compose.dev.yml exec app cargo run -- db:seed
 
-# Market data CLI commands
-docker compose exec app cargo run -- instruments:sync-binance-usdm
-docker compose exec app cargo run -- candles:backfill --days 730
-docker compose exec app cargo run -- market:ingest
-docker compose exec app cargo run -- market:ingest --backfill-only
+# Optional manual market data CLI commands (already automated lazily / via workers)
+docker compose -f docker-compose.yml -f docker-compose.dev.yml exec app cargo run -- instruments:sync-binance-usdm
+docker compose -f docker-compose.yml -f docker-compose.dev.yml exec app cargo run -- candles:backfill --days 730
+docker compose -f docker-compose.yml -f docker-compose.dev.yml exec app cargo run -- market:sync-funding
+docker compose -f docker-compose.yml -f docker-compose.dev.yml exec app cargo run -- market:sync-open-interest
 
-# Rust verification & formatting
-docker compose exec app cargo test
-docker compose exec app cargo clippy --all-targets
-docker compose exec app cargo fmt --check
+# Rust verification
+docker compose -f docker-compose.yml -f docker-compose.dev.yml exec app cargo test
+docker compose -f docker-compose.yml -f docker-compose.dev.yml exec app cargo check --all-targets
 
-# Frontend build, typecheck & lint
-docker compose exec app npm run build
-docker compose exec app npm run types:check
-docker compose exec app npm run check
+# Frontend build, typecheck, lint & Playwright E2E
+docker compose -f docker-compose.yml -f docker-compose.dev.yml exec app npm run build
+docker compose -f docker-compose.yml -f docker-compose.dev.yml exec app npm run types:check
+docker compose -f docker-compose.yml -f docker-compose.dev.yml exec app npm run check
+docker run --rm --network host -v "$(pwd):/work" -v crypto-rust_node_modules_cache:/work/node_modules -w /work mcr.microsoft.com/playwright:v1.50.0-noble npm run test:e2e
 ```
 
 ---

@@ -1129,6 +1129,10 @@ Tabel dan continuous aggregates di bawah ini sudah aktif di migrasi untuk mengge
 | `ticker:{SYMBOL}` | Pub/Sub Channel | N/A | Stream frame ticker/mark price live dari `market:ingest` menuju `CandlePubSubHub` (`/ws`). |
 | `alert:user:{user_id}` | Pub/Sub Channel | N/A | Event `TriggeredAlertEvent` (`"type":"alert"`) yang dipublish `PriceAlertEvaluator` dan didorong ke koneksi `/ws` milik user terkait. |
 | `alerts:reload` | Pub/Sub Channel | N/A | Sinyal kontrol (`"reload"`) dari API CRUD alert agar worker menyegarkan cache alert aktif di memori. |
+| `market:stream:subscribe` | Pub/Sub Channel | N/A | Sinyal `instrument_id` dari on-demand chart/watchlist ke `market_worker` untuk dynamic WSS `SUBSCRIBE` + 24h micro-backfill. |
+| `candle_fetch:{id}:{tf}:{bucket}` | String (UUID token) | `15s` | Single-flight lock untuk deduplikasi on-demand hydration REST `/fapi/v1/klines` antar request paralel. |
+| `binance:fapi:weight_cooldown:{hash}` | String `"1"` | `60s` | Guard cooldown saat `x-mbx-used-weight-1m >= 1800` agar fetch on-demand tidak terkena rate-limit Binance. |
+| `instruments:binance_usdm:synced` / `:miss_sync` / `:sync_lock` | String / Lock | `24h` / `5m` / `15s` | Penanda lazy auto-sync `exchangeInfo`, cooldown pencarian kosong, dan single-flight lock sinkronisasi instrumen. |
 
 ### 4.2 Keyspace Blueprint M2-M4 (`[TODO]`)
 
@@ -1191,9 +1195,9 @@ Setiap request HTTP diberi `trace_id` UUIDv4 (dari header `X-Request-Id`/`X-Trac
 | `[DONE]` | `GET/POST /api/v1/users/credentials`, `POST .../credentials/{id}/default`, `DELETE .../credentials/{id}` | Session / Bearer | Daftar `exchange_accounts` + `api_key_masked`, verifikasi `ExchangeConnector` (`MockConnector` sementara untuk testnet/mock), simpan AES-256-GCM per-field IV, set default account, dan key shredding saat delete. |
 | **Risk** `[DONE]` | `GET /api/v1/risk/status` | Session / Bearer | Status risiko & rolling 24h loss per `exchange_account_id` aktif dari `daily_risk_ledgers` + Redis `user_losses:{exchange_account_id}`. |
 | `[DONE]` | `POST /api/v1/risk/reset-circuit-breaker` | Session / Bearer | Reset manual breaker per akun (`exchange_account_id`, `confirm`, `reason`), bersihkan `cb_lock:{exchange_account_id}`, pulihkan `NORMAL`. |
-| **Chart & Market Stream** `[DONE]` | `GET /api/v1/instruments` | Session | Daftar instrumen `instruments` (`?q=` pencarian ticker/nama, `?all=true` untuk menyertakan non-streaming). |
+| **Chart & Market Stream** `[DONE]` | `GET /api/v1/instruments` | Session | Daftar instrumen `instruments` (`?q=` pencarian ticker/nama case-insensitive; `?all=true` menyertakan non-streaming dan memicu lazy auto-sync Binance `exchangeInfo` via single-flight lock jika belum tersinkron). |
 | `[DONE]` | `GET /api/v1/instruments/{id}/stats` | Session | Ringkasan statistik simbol termasuk ticker 24h Redis, mark price, funding rate, dan 52-week high/low (`stats52w:{SYMBOL}`). |
-| `[DONE]` | `GET /api/v1/candles` | Session | Query historis OHLCV dari hypertable `candles_1m` / 9 continuous aggregates (`?instrument_id=&tf=&to=&limit=1..=1000`, default `500`), digabung candle in-flight dari Redis `live:{SYMBOL}:{tf}`. |
+| `[DONE]` | `GET /api/v1/candles` | Session | Query historis OHLCV (`?instrument_id=&tf=&to=&limit=1..=1000`, default `500`) dengan on-demand Binance REST hydration saat data DB kurang (`1m` ke TimescaleDB, `>= 1h` fast-path cache), auto-flip `is_streaming = TRUE` + `market:stream:subscribe`, dan merge `live:{SYMBOL}:{tf}`. |
 | `[DONE]` | `GET/POST /api/v1/layouts`, `GET/PUT/DELETE /api/v1/layouts/{id}` | Session | Persistensi workspace chart (`instrument_id`, `timeframe`, `settings` JSONB, `indicators` array beserta `pane_index`, `params`, `style`). |
 | `[DONE]` | `GET/POST /api/v1/watchlists`, `PUT/DELETE /api/v1/watchlists/{id}`, `POST/DELETE /api/v1/watchlists/{id}/items...` | Session | CRUD multi-watchlist warna dan manajemen item instrumen terurut (`sort_order`). |
 | `[DONE]` | `GET/POST /api/v1/drawings`, `PUT/DELETE /api/v1/drawings/{id}`, `DELETE /api/v1/drawings` | Session | CRUD drawing tools persisten (`tool_type`, `points` JSONB, `style` JSONB, `is_locked`, `is_visible`) serta bulk clear per `instrument_id`/`layout_id`. |
