@@ -1,0 +1,24 @@
+[
+  {
+    "orderId": 22542180,
+    "symbol": "BTCUSDT",
+    "status": "NEW",
+    "clientOrderId": "CR_TRD1_LIMIT_ENTRY",
+    "price": "63500.0",
+    "avgPrice": "0.0",
+    "origQty": "0.020",
+    "executedQty": "0.000",
+    "cumQuote": "0.0",
+    "timeInForce": "GTC",
+    "type": "LIMIT",
+    "reduceOnly": false,
+    "closePosition": false,
+    "side": "BUY",
+    "positionSide": "BOTH",
+    "stopPrice": "0.0",
+    "workingType": "CONTRACT_PRICE",
+    "priceProtect": false,
+    "origType": "LIMIT",
+    "updateTime": 1767300003000
+  }
+]

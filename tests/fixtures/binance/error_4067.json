@@ -1,0 +1,4 @@
+{
+  "code": -4067,
+  "msg": "Position side cannot be changed if there exists open orders."
+}

@@ -1,0 +1,47 @@
+{
+  "totalInitialMargin": "320.50000000",
+  "totalMaintMargin": "25.64000000",
+  "totalWalletBalance": "10500.25000000",
+  "totalUnrealizedProfit": "125.75000000",
+  "totalMarginBalance": "10626.00000000",
+  "totalPositionInitialMargin": "320.50000000",
+  "totalOpenOrderInitialMargin": "0.00000000",
+  "totalCrossWalletBalance": "10500.25000000",
+  "totalCrossUnPnl": "125.75000000",
+  "availableBalance": "10305.50000000",
+  "maxWithdrawAmount": "10305.50000000",
+  "canTrade": true,
+  "multiAssetsMargin": false,
+  "updateTime": 1767300000000,
+  "assets": [
+    {
+      "asset": "USDT",
+      "walletBalance": "10500.25000000",
+      "unrealizedProfit": "125.75000000",
+      "marginBalance": "10626.00000000",
+      "maintMargin": "25.64000000",
+      "initialMargin": "320.50000000",
+      "positionInitialMargin": "320.50000000",
+      "openOrderInitialMargin": "0.00000000",
+      "crossWalletBalance": "10500.25000000",
+      "crossUnPnl": "125.75000000",
+      "availableBalance": "10305.50000000",
+      "maxWithdrawAmount": "10305.50000000",
+      "updateTime": 1767300000000
+    }
+  ],
+  "positions": [
+    {
+      "symbol": "BTCUSDT",
+      "positionSide": "BOTH",
+      "positionAmt": "0.050",
+      "unrealizedProfit": "125.75000000",
+      "isolatedMargin": "0.00000000",
+      "notional": "3205.00000000",
+      "isolatedWallet": "0.00000000",
+      "initialMargin": "320.50000000",
+      "maintMargin": "25.64000000",
+      "updateTime": 1767300000000
+    }
+  ]
+}

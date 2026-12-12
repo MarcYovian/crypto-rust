@@ -1,0 +1,344 @@
+use std::collections::HashMap;
+use std::str::FromStr;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use laravel::auth::Authenticated;
+use laravel::axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use laravel::prelude::*;
+use laravel::redis::{self, Subscription};
+use laravel::task;
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
+
+use crate::models::User;
+use crate::services::kline_aggregator::ChartTimeframe;
+
+const MAX_SUBSCRIPTIONS: usize = 64;
+const BROADCAST_CAPACITY: usize = 256;
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const REDIS_PATTERNS: [&str; 5] = ["candle:*", "ticker:*", "alert:user:*", "trade:user:*", "risk:user:*"];
+
+static HUB: OnceLock<Arc<CandlePubSubHub>> = OnceLock::new();
+
+pub struct CandlePubSubHub {
+    senders: RwLock<HashMap<String, broadcast::Sender<String>>>,
+    listener: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl CandlePubSubHub {
+    pub fn global() -> Arc<Self> {
+        HUB.get_or_init(|| {
+            Arc::new(Self {
+                senders: RwLock::new(HashMap::new()),
+                listener: Mutex::new(None),
+            })
+        })
+        .clone()
+    }
+
+    pub async fn ensure_redis_listener(&self) -> laravel::Result<()> {
+        let mut listener = self.listener.lock().await;
+
+        if listener.as_ref().is_some_and(|handle| !handle.is_finished()) {
+            return Ok(());
+        }
+
+        let subscription = redis::default_connection()?.psubscribe(&REDIS_PATTERNS).await?;
+        let hub = Self::global();
+
+        *listener = Some(task::spawn(async move {
+            hub.forward_redis(subscription).await;
+        }));
+
+        Ok(())
+    }
+
+    pub async fn subscribe(&self, channel: &str) -> broadcast::Receiver<String> {
+        let mut senders = self.senders.write().await;
+
+        senders
+            .entry(channel.to_owned())
+            .or_insert_with(|| broadcast::channel(BROADCAST_CAPACITY).0)
+            .subscribe()
+    }
+
+    pub async fn unsubscribe(&self, channel: &str) {
+        let mut senders = self.senders.write().await;
+
+        if senders.get(channel).is_some_and(|sender| sender.receiver_count() == 0) {
+            senders.remove(channel);
+        }
+    }
+
+    async fn forward_redis(self: &Arc<Self>, mut subscription: Subscription) {
+        loop {
+            while let Some(message) = subscription.next().await {
+                let channel = message.channel().to_owned();
+                let payload = message.text().to_string();
+
+                if let Some(sender) = self.senders.read().await.get(&channel).cloned() {
+                    let _ = sender.send(payload);
+                }
+            }
+
+            loop {
+                task::sleep(Duration::from_secs(1)).await;
+
+                let connection = match redis::default_connection() {
+                    Ok(connection) => connection,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Redis pub/sub reconnect failed");
+                        continue;
+                    }
+                };
+
+                match connection.psubscribe(&REDIS_PATTERNS).await {
+                    Ok(next) => {
+                        subscription = next;
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Redis pub/sub resubscribe failed");
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub async fn connect(Authenticated(user): Authenticated<User>, ws: WebSocketUpgrade) -> laravel::Result<Response> {
+    let hub = CandlePubSubHub::global();
+    hub.ensure_redis_listener().await?;
+
+    Ok(Response::from_http(
+        ws.on_upgrade(move |socket| handle_socket(socket, hub, user.id)),
+    ))
+}
+
+async fn spawn_channel_forwarder(
+    hub: &Arc<CandlePubSubHub>,
+    channel: &str,
+    fan_in: &mpsc::Sender<String>,
+) -> tokio::task::JoinHandle<()> {
+    let mut receiver = hub.subscribe(channel).await;
+    let fan_in = fan_in.clone();
+
+    tokio::spawn(async move {
+        loop {
+            match receiver.recv().await {
+                Ok(message) => {
+                    if fan_in.send(message).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+}
+
+async fn handle_socket(socket: WebSocket, hub: Arc<CandlePubSubHub>, user_id: u64) {
+    let (mut sink, mut stream) = socket.split();
+    let (fan_in, mut fan_out) = mpsc::channel::<String>(BROADCAST_CAPACITY);
+    let mut forwarders: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    let auto_channels = [
+        format!("alert:user:{user_id}"),
+        format!("trade:user:{user_id}"),
+        format!("risk:user:{user_id}"),
+    ];
+    let mut auto_forwarders = Vec::with_capacity(auto_channels.len());
+    for channel in auto_channels {
+        let handle = spawn_channel_forwarder(&hub, &channel, &fan_in).await;
+        auto_forwarders.push((channel, handle));
+    }
+    let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            incoming = stream.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        match parse_command(&text) {
+                            Ok(ClientCommand::Subscribe { channel }) => {
+                                if !forwarders.contains_key(&channel) {
+                                    if forwarders.len() >= MAX_SUBSCRIPTIONS {
+                                        if send_json(&mut sink, json!({
+                                            "action": "error",
+                                            "error": "Subscription limit reached.",
+                                        })).await.is_err() {
+                                            break;
+                                        }
+                                    } else {
+                                        let handle = spawn_channel_forwarder(&hub, &channel, &fan_in).await;
+                                        forwarders.insert(channel, handle);
+                                    }
+                                }
+                            }
+                            Ok(ClientCommand::Unsubscribe { channel }) => {
+                                if let Some(handle) = forwarders.remove(&channel) {
+                                    handle.abort();
+                                    hub.unsubscribe(&channel).await;
+                                }
+                            }
+                            Err(message) => {
+                                if send_json(&mut sink, json!({
+                                    "action": "error",
+                                    "error": message,
+                                })).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if sink.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(_))) => break,
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => break,
+                }
+            }
+            Some(message) = fan_out.recv() => {
+                if sink.send(Message::Text(message.into())).await.is_err() {
+                    break;
+                }
+            }
+            _ = heartbeat.tick() => {
+                if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    for (channel, handle) in forwarders.drain() {
+        handle.abort();
+        let _ = handle.await;
+        hub.unsubscribe(&channel).await;
+    }
+
+    for (channel, handle) in auto_forwarders {
+        handle.abort();
+        let _ = handle.await;
+        hub.unsubscribe(&channel).await;
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ClientCommand {
+    Subscribe { channel: String },
+    Unsubscribe { channel: String },
+}
+
+#[derive(Deserialize)]
+struct RawClientCommand {
+    action: String,
+    channel: Option<String>,
+    symbol: String,
+    tf: Option<String>,
+}
+
+fn parse_command(text: &str) -> Result<ClientCommand, String> {
+    let command: RawClientCommand =
+        serde_json::from_str(text).map_err(|_| "Invalid WebSocket command payload.".to_owned())?;
+
+    let symbol = command.symbol.trim().to_ascii_uppercase();
+
+    if symbol.is_empty() || symbol.len() > 32 || !symbol.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return Err("Symbol must be 1 to 32 alphanumeric characters.".to_owned());
+    }
+
+    let channel_kind = command
+        .channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("candle");
+
+    let channel = match channel_kind {
+        "candle" => {
+            let tf_raw = command
+                .tf
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Unsupported timeframe.".to_owned())?;
+            let tf = ChartTimeframe::from_str(tf_raw).map_err(|_| "Unsupported timeframe.".to_owned())?;
+            format!("candle:{symbol}:{}", tf.as_str())
+        }
+        "ticker" => format!("ticker:{symbol}"),
+        _ => return Err("Channel must be `candle` or `ticker`.".to_owned()),
+    };
+
+    match command.action.as_str() {
+        "subscribe" => Ok(ClientCommand::Subscribe { channel }),
+        "unsubscribe" => Ok(ClientCommand::Unsubscribe { channel }),
+        _ => Err("Action must be `subscribe` or `unsubscribe`.".to_owned()),
+    }
+}
+
+async fn send_json(
+    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    value: serde_json::Value,
+) -> Result<(), ()> {
+    sink.send(Message::Text(value.to_string().into())).await.map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_command_supports_backward_compatible_candle_and_ticker_channels() {
+        assert_eq!(
+            parse_command(r#"{"action":"subscribe","symbol":"btcusdt","tf":"15m"}"#),
+            Ok(ClientCommand::Subscribe {
+                channel: "candle:BTCUSDT:15m".to_owned(),
+            })
+        );
+
+        assert_eq!(
+            parse_command(r#"{"action":"unsubscribe","channel":"candle","symbol":"ETHUSDT","tf":"4h"}"#),
+            Ok(ClientCommand::Unsubscribe {
+                channel: "candle:ETHUSDT:4h".to_owned(),
+            })
+        );
+
+        assert_eq!(
+            parse_command(r#"{"action":"subscribe","channel":"ticker","symbol":"btcusdt"}"#),
+            Ok(ClientCommand::Subscribe {
+                channel: "ticker:BTCUSDT".to_owned(),
+            })
+        );
+
+        assert_eq!(
+            parse_command(r#"{"action":"unsubscribe","channel":"ticker","symbol":"SOLUSDT","tf":"1m"}"#),
+            Ok(ClientCommand::Unsubscribe {
+                channel: "ticker:SOLUSDT".to_owned(),
+            })
+        );
+
+        assert_eq!(
+            parse_command(r#"{"action":"subscribe","channel":"candle","symbol":"BTCUSDT"}"#),
+            Err("Unsupported timeframe.".to_owned())
+        );
+
+        assert_eq!(
+            parse_command(r#"{"action":"subscribe","channel":"depth","symbol":"BTCUSDT"}"#),
+            Err("Channel must be `candle` or `ticker`.".to_owned())
+        );
+
+        assert_eq!(
+            parse_command(r#"{"action":"subscribe","channel":"ticker","symbol":"BTC-USDT"}"#),
+            Err("Symbol must be 1 to 32 alphanumeric characters.".to_owned())
+        );
+    }
+}

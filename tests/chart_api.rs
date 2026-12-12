@@ -1,0 +1,732 @@
+use std::str::FromStr;
+
+use app::http::handlers::ws::CandlePubSubHub;
+use app::models::{ChartLayout, Instrument, LayoutIndicator, User};
+use app::services::binance_market_stream::RedisCandlePayload;
+use app::services::kline_aggregator::{CandleBar, ChartTimeframe};
+use laravel::db;
+use laravel::redis;
+use laravel::testing::prelude::*;
+use rust_decimal::Decimal;
+use serde_json::json;
+use uuid::Uuid;
+
+fn dec(value: &str) -> Decimal {
+    Decimal::from_str(value).expect("valid decimal")
+}
+
+fn db_dec(value: &str) -> laravel::numeric::Decimal {
+    value.parse().expect("valid decimal")
+}
+
+async fn insert_candle_1m(
+    instrument_id: i32,
+    time_secs: i64,
+    open: &str,
+    high: &str,
+    low: &str,
+    close: &str,
+    volume: &str,
+) -> laravel::Result<()> {
+    let open = db_dec(open);
+    let high = db_dec(high);
+    let low = db_dec(low);
+    let close = db_dec(close);
+    let volume = db_dec(volume);
+
+    db::query!(
+        "INSERT INTO candles_1m (time, instrument_id, open, high, low, close, volume)
+         VALUES (to_timestamp({time_secs}), {instrument_id}, {open}, {high}, {low}, {close}, {volume})
+         ON CONFLICT (instrument_id, time) DO UPDATE
+         SET open = EXCLUDED.open,
+             high = EXCLUDED.high,
+             low = EXCLUDED.low,
+             close = EXCLUDED.close,
+             volume = EXCLUDED.volume"
+    )
+    .insert()
+    .await?;
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn chart_routes_require_authentication(app: Application) -> laravel::Result<()> {
+    let random_id = Uuid::new_v4();
+
+    app.get("/api/v1/instruments").await.assert_status(401);
+    app.get("/api/v1/candles?instrument_id=1&tf=1m")
+        .await
+        .assert_status(401);
+    app.get("/api/v1/layouts").await.assert_status(401);
+    app.post("/api/v1/layouts")
+        .json(json!({
+            "name": "Test",
+            "instrument_id": 1,
+            "timeframe": "1m",
+            "settings": {"theme":"obsidian"},
+            "indicators": []
+        }))
+        .await
+        .assert_status(401);
+    app.get(format!("/api/v1/layouts/{random_id}")).await.assert_status(401);
+    app.put(format!("/api/v1/layouts/{random_id}"))
+        .json(json!({
+            "name": "Test",
+            "instrument_id": 1,
+            "timeframe": "1m",
+            "settings": {"theme":"obsidian"},
+            "indicators": []
+        }))
+        .await
+        .assert_status(401);
+    app.delete(format!("/api/v1/layouts/{random_id}"))
+        .await
+        .assert_status(401);
+
+    app.get("/chart").await.assert_redirect_to("/login");
+    app.get("/ws").await.assert_redirect_to("/login");
+    app.get("/ws")
+        .header("accept", "application/json")
+        .await
+        .assert_status(401);
+
+    let auth_user = User::factory().create().await?;
+    // Authenticated request without WebSocket upgrade headers reaches handler and returns 400.
+    app.get("/ws").acting_as(&auth_user).await.assert_status(400);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn instruments_index_returns_active_filtered_list(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+
+    // Migration seeds active BINANCE_FUTURES instruments including 1000PEPEUSDT.
+    let pepe = Instrument::query()
+        .filter(Instrument::ticker.eq("1000PEPEUSDT"))
+        .first_or_fail()
+        .await?;
+    let inactive = Instrument::factory().binance().inactive().create().await?;
+    let non_streaming = Instrument::factory().binance().create().await?;
+
+    let res = app.get("/api/v1/instruments?q=PEPE").acting_as(&user).await;
+
+    res.assert_ok()
+        .assert_json_path("success", true)
+        .assert_json_path("data.instruments.0.ticker", "1000PEPEUSDT")
+        .assert_json_path("data.instruments.0.exchange_code", "BINANCE_FUTURES")
+        .assert_json_path("data.instruments.0.is_active", true);
+
+    let body: serde_json::Value = serde_json::from_str(&res.text()).expect("json");
+    let instruments = body["data"]["instruments"].as_array().expect("instruments array");
+    assert_eq!(instruments.len(), 1);
+    assert_eq!(instruments[0]["id"], json!(pepe.id));
+    assert!(instruments[0]["timezone"].is_string());
+    assert!(instruments[0]["is_24_7"].is_boolean());
+    assert!(instruments[0].get("tick_size").is_some());
+
+    // Inactive and non-streaming instruments should not be returned.
+    let res_all = app.get("/api/v1/instruments").acting_as(&user).await;
+    res_all.assert_ok();
+    let body_all: serde_json::Value = serde_json::from_str(&res_all.text()).expect("json");
+    let all = body_all["data"]["instruments"].as_array().expect("array");
+    assert!(all.iter().all(|i| i["id"] != json!(inactive.id)));
+    assert!(all.iter().all(|i| i["id"] != json!(non_streaming.id)));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn candles_endpoint_queries_1m_and_5m_and_handles_errors(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let instrument = Instrument::factory().binance().create().await?;
+    let inactive = Instrument::factory().binance().inactive().create().await?;
+
+    // 1_700_000_100 is divisible by 300 so both 1m candles land inside the exact 5m bucket.
+    let base = 1_700_000_100_i64;
+    insert_candle_1m(instrument.id, base, "100.0", "110.0", "99.0", "105.0", "10.0").await?;
+    insert_candle_1m(instrument.id, base + 60, "105.0", "112.0", "104.0", "108.0", "7.5").await?;
+
+    // 1m query
+    let res_1m = app
+        .get(format!(
+            "/api/v1/candles?instrument_id={}&tf=1m&limit=10",
+            instrument.id
+        ))
+        .acting_as(&user)
+        .await;
+    res_1m
+        .assert_ok()
+        .assert_json_path("success", true)
+        .assert_json_path("data.instrument_id", instrument.id)
+        .assert_json_path("data.ticker", instrument.ticker.clone())
+        .assert_json_path("data.tf", "1m");
+
+    let body_1m: serde_json::Value = serde_json::from_str(&res_1m.text()).expect("json");
+    let candles_1m = body_1m["data"]["candles"].as_array().expect("candles");
+    assert_eq!(candles_1m.len(), 2);
+    assert_eq!(candles_1m[0]["time"], json!(base));
+    assert_eq!(candles_1m[1]["time"], json!(base + 60));
+    assert_eq!(candles_1m[0]["is_closed"], json!(true));
+    // Decimal strings (no float numbers)
+    assert!(candles_1m[0]["open"].is_string());
+    assert!(candles_1m[0]["volume"].is_string());
+    assert_eq!(dec(candles_1m[0]["open"].as_str().unwrap()), dec("100.0"));
+    assert_eq!(dec(candles_1m[0]["high"].as_str().unwrap()), dec("110.0"));
+    assert_eq!(dec(candles_1m[0]["low"].as_str().unwrap()), dec("99.0"));
+    assert_eq!(dec(candles_1m[0]["close"].as_str().unwrap()), dec("105.0"));
+    assert_eq!(dec(candles_1m[0]["volume"].as_str().unwrap()), dec("10.0"));
+
+    // 5m query (continuous aggregate, real-time view).
+    let res_5m = app
+        .get(format!(
+            "/api/v1/candles?instrument_id={}&tf=5m&limit=10",
+            instrument.id
+        ))
+        .acting_as(&user)
+        .await;
+    res_5m.assert_ok().assert_json_path("data.tf", "5m");
+
+    let body_5m: serde_json::Value = serde_json::from_str(&res_5m.text()).expect("json");
+    let candles_5m = body_5m["data"]["candles"].as_array().expect("candles");
+    assert_eq!(candles_5m.len(), 1);
+    assert_eq!(candles_5m[0]["time"], json!(base));
+    assert_eq!(dec(candles_5m[0]["open"].as_str().unwrap()), dec("100.0"));
+    assert_eq!(dec(candles_5m[0]["high"].as_str().unwrap()), dec("112.0"));
+    assert_eq!(dec(candles_5m[0]["low"].as_str().unwrap()), dec("99.0"));
+    assert_eq!(dec(candles_5m[0]["close"].as_str().unwrap()), dec("108.0"));
+    assert_eq!(dec(candles_5m[0]["volume"].as_str().unwrap()), dec("17.5"));
+
+    // `to` filter excludes last candle.
+    let res_to = app
+        .get(format!(
+            "/api/v1/candles?instrument_id={}&tf=1m&to={}&limit=10",
+            instrument.id,
+            base + 60
+        ))
+        .acting_as(&user)
+        .await;
+    let body_to: serde_json::Value = serde_json::from_str(&res_to.text()).expect("json");
+    let candles_to = body_to["data"]["candles"].as_array().expect("candles");
+    assert_eq!(candles_to.len(), 1);
+    assert_eq!(candles_to[0]["time"], json!(base));
+
+    // limit clamp
+    let res_limit = app
+        .get(format!("/api/v1/candles?instrument_id={}&tf=1m&limit=1", instrument.id))
+        .acting_as(&user)
+        .await;
+    let body_limit: serde_json::Value = serde_json::from_str(&res_limit.text()).expect("json");
+    let candles_limit = body_limit["data"]["candles"].as_array().expect("candles");
+    assert_eq!(candles_limit.len(), 1);
+
+    // 4h timeframe -> 200
+    app.get(format!("/api/v1/candles?instrument_id={}&tf=4h", instrument.id))
+        .acting_as(&user)
+        .await
+        .assert_status(200)
+        .assert_json_path("success", true)
+        .assert_json_path("data.tf", "4h");
+
+    // Invalid tf -> 422
+    app.get(format!("/api/v1/candles?instrument_id={}&tf=6h", instrument.id))
+        .acting_as(&user)
+        .await
+        .assert_status(422)
+        .assert_json_path("success", false)
+        .assert_json_path("error.code", "INVALID_TIMEFRAME")
+        .assert_json_path("error.details.0.field", "tf");
+
+    // Missing/inactive instrument -> 404
+    app.get(format!("/api/v1/candles?instrument_id={}&tf=1m", inactive.id))
+        .acting_as(&user)
+        .await
+        .assert_status(404)
+        .assert_json_path("error.code", "INSTRUMENT_NOT_FOUND");
+
+    app.get("/api/v1/candles?instrument_id=999999&tf=1m")
+        .acting_as(&user)
+        .await
+        .assert_status(404)
+        .assert_json_path("error.code", "INSTRUMENT_NOT_FOUND");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn candles_endpoint_merges_redis_live_bar(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let instrument = Instrument::factory().binance().create().await?;
+
+    // Use a "current" bucket so live merge applies (to is none).
+    let now_secs = laravel::now().timestamp().as_second();
+    let bucket = now_secs.div_euclid(60) * 60;
+    let prev = bucket - 60;
+
+    insert_candle_1m(instrument.id, prev, "100.0", "101.0", "99.0", "100.5", "5.0").await?;
+    insert_candle_1m(instrument.id, bucket, "100.5", "102.0", "100.0", "101.0", "1.0").await?;
+
+    // Redis live bar for same bucket should REPLACE last bar (no duplicate timestamp).
+    let live_replace = RedisCandlePayload::from_bar(
+        &instrument.ticker,
+        ChartTimeframe::M1,
+        CandleBar {
+            time: bucket,
+            open: dec("100.5"),
+            high: dec("103.0"),
+            low: dec("100.0"),
+            close: dec("102.5"),
+            volume: dec("2.5"),
+            is_closed: false,
+        },
+    );
+    let key_1m = format!("live:{}:1m", instrument.ticker);
+    let payload_json = serde_json::to_string(&live_replace)?;
+    let _: () = redis::default_connection()?
+        .pipeline(|pipe| {
+            pipe.set_ex(&key_1m, &payload_json, 60_u64).ignore();
+        })
+        .await?;
+
+    let res = app
+        .get(format!(
+            "/api/v1/candles?instrument_id={}&tf=1m&limit=10",
+            instrument.id
+        ))
+        .acting_as(&user)
+        .await;
+    res.assert_ok();
+    let body: serde_json::Value = serde_json::from_str(&res.text()).expect("json");
+    let candles = body["data"]["candles"].as_array().expect("candles");
+    assert_eq!(candles.len(), 2);
+    assert_eq!(candles[1]["time"], json!(bucket));
+    assert_eq!(dec(candles[1]["close"].as_str().unwrap()), dec("102.5"));
+    assert_eq!(dec(candles[1]["volume"].as_str().unwrap()), dec("2.5"));
+    assert_eq!(candles[1]["is_closed"], json!(false));
+
+    // Redis live bar newer than last DB bar should APPEND.
+    let next_bucket = bucket + 60;
+    let live_append = RedisCandlePayload::from_bar(
+        &instrument.ticker,
+        ChartTimeframe::M1,
+        CandleBar {
+            time: next_bucket,
+            open: dec("102.5"),
+            high: dec("104.0"),
+            low: dec("102.0"),
+            close: dec("103.5"),
+            volume: dec("1.0"),
+            is_closed: false,
+        },
+    );
+    let payload_json = serde_json::to_string(&live_append)?;
+    let _: () = redis::default_connection()?
+        .pipeline(|pipe| {
+            pipe.set_ex(&key_1m, &payload_json, 60_u64).ignore();
+        })
+        .await?;
+
+    let res2 = app
+        .get(format!(
+            "/api/v1/candles?instrument_id={}&tf=1m&limit=10",
+            instrument.id
+        ))
+        .acting_as(&user)
+        .await;
+    let body2: serde_json::Value = serde_json::from_str(&res2.text()).expect("json");
+    let candles2 = body2["data"]["candles"].as_array().expect("candles");
+    assert_eq!(candles2.len(), 3);
+    assert_eq!(candles2[2]["time"], json!(next_bucket));
+    assert_eq!(dec(candles2[2]["close"].as_str().unwrap()), dec("103.5"));
+
+    // 5m live merge replacement + `to <= bucket_5m` pagination guard.
+    let bucket_5m = now_secs.div_euclid(300) * 300;
+    let key_5m = format!("live:{}:5m", instrument.ticker);
+    let live_5m = RedisCandlePayload::from_bar(
+        &instrument.ticker,
+        ChartTimeframe::M5,
+        CandleBar {
+            time: bucket_5m,
+            open: dec("99.0"),
+            high: dec("109.0"),
+            low: dec("98.5"),
+            close: dec("107.25"),
+            volume: dec("42.0"),
+            is_closed: false,
+        },
+    );
+    let live_5m_json = serde_json::to_string(&live_5m)?;
+    let _: () = redis::default_connection()?
+        .pipeline(|pipe| {
+            pipe.set_ex(&key_5m, &live_5m_json, 60_u64).ignore();
+        })
+        .await?;
+
+    let res_5m = app
+        .get(format!(
+            "/api/v1/candles?instrument_id={}&tf=5m&limit=10",
+            instrument.id
+        ))
+        .acting_as(&user)
+        .await;
+    res_5m.assert_ok();
+    let body_5m: serde_json::Value = serde_json::from_str(&res_5m.text()).expect("json");
+    let candles_5m = body_5m["data"]["candles"].as_array().expect("candles");
+    let matching_5m: Vec<_> = candles_5m
+        .iter()
+        .filter(|bar| bar["time"] == json!(bucket_5m))
+        .collect();
+    assert_eq!(matching_5m.len(), 1);
+    assert_eq!(dec(matching_5m[0]["close"].as_str().unwrap()), dec("107.25"));
+    assert_eq!(dec(matching_5m[0]["volume"].as_str().unwrap()), dec("42.0"));
+    assert_eq!(matching_5m[0]["is_closed"], json!(false));
+
+    // When scrolling back before current 5m bucket (`to <= bucket_5m`), live bar must NOT be appended.
+    let res_to = app
+        .get(format!(
+            "/api/v1/candles?instrument_id={}&tf=5m&to={}&limit=10",
+            instrument.id, bucket_5m
+        ))
+        .acting_as(&user)
+        .await;
+    res_to.assert_ok();
+    let body_to: serde_json::Value = serde_json::from_str(&res_to.text()).expect("json");
+    let candles_to = body_to["data"]["candles"].as_array().expect("candles");
+    assert!(candles_to.iter().all(|bar| bar["time"].as_i64().unwrap() < bucket_5m));
+
+    let _: () = redis::default_connection()?
+        .pipeline(|pipe| {
+            pipe.del(&key_1m).ignore();
+            pipe.del(&key_5m).ignore();
+        })
+        .await?;
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn layouts_crud_validation_and_cross_tenant_policy(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let other = User::factory().create().await?;
+    let instrument = Instrument::factory().binance().create().await?;
+    let other_instrument = Instrument::factory().binance().create().await?;
+
+    // Validation: bad timeframe / bad indicator type / negative pane_index / bad settings shape
+    let bad = app
+        .post("/api/v1/layouts")
+        .acting_as(&user)
+        .json(json!({
+            "name": "Bad",
+            "instrument_id": instrument.id,
+            "timeframe": "6h",
+            "settings": "not-an-object",
+            "indicators": [
+                {"indicator_type": "NOPE", "pane_index": -1, "params": {}, "style": {}}
+            ]
+        }))
+        .await;
+    bad.assert_status(422);
+    let bad_body: serde_json::Value = serde_json::from_str(&bad.text()).expect("json");
+    assert!(
+        bad_body["errors"]["timeframe"]
+            .as_array()
+            .is_some_and(|errors| !errors.is_empty())
+    );
+    assert!(
+        bad_body["errors"]["settings"]
+            .as_array()
+            .is_some_and(|errors| !errors.is_empty())
+    );
+    assert!(
+        bad_body["errors"]["indicators.0.indicator_type"]
+            .as_array()
+            .is_some_and(|errors| !errors.is_empty())
+    );
+    assert!(
+        bad_body["errors"]["indicators.0.pane_index"]
+            .as_array()
+            .is_some_and(|errors| !errors.is_empty())
+    );
+
+    // Create with 4h timeframe
+    let create_4h_res = app
+        .post("/api/v1/layouts")
+        .acting_as(&user)
+        .json(json!({
+            "name": "4H Layout",
+            "instrument_id": instrument.id,
+            "timeframe": "4h",
+            "settings": {"theme":"obsidian"},
+            "indicators": []
+        }))
+        .await;
+    create_4h_res
+        .assert_status(201)
+        .assert_json_path("success", true)
+        .assert_json_path("data.layout.timeframe", "4h");
+    let create_4h_body: serde_json::Value = serde_json::from_str(&create_4h_res.text()).expect("json");
+    let layout_4h_id = create_4h_body["data"]["layout"]["id"].as_str().expect("4h id");
+    app.delete(format!("/api/v1/layouts/{layout_4h_id}"))
+        .acting_as(&user)
+        .await
+        .assert_status(200);
+
+    // Create
+    let create_res = app
+        .post("/api/v1/layouts")
+        .acting_as(&user)
+        .json(json!({
+            "name": "My Layout",
+            "instrument_id": instrument.id,
+            "timeframe": "15m",
+            "settings": {"theme":"obsidian","chartType":"candlestick","logScale":false},
+            "indicators": [
+                {
+                    "indicator_type": "ema",
+                    "pane_index": 0,
+                    "params": {"period": 21},
+                    "style": {"color":"#f59e0b"},
+                    "sort_order": 10,
+                    "is_visible": true
+                },
+                {
+                    "indicator_type": "RSI",
+                    "pane_index": 1,
+                    "params": {"period": 14},
+                    "style": {"color":"#22c55e"},
+                    "sort_order": 2,
+                    "is_visible": true
+                }
+            ]
+        }))
+        .await;
+
+    create_res
+        .assert_status(201)
+        .assert_json_path("success", true)
+        .assert_json_path("data.layout.name", "My Layout")
+        .assert_json_path("data.layout.instrument_id", instrument.id)
+        .assert_json_path("data.layout.timeframe", "15m");
+
+    let create_body: serde_json::Value = serde_json::from_str(&create_res.text()).expect("json");
+    let layout_id = create_body["data"]["layout"]["id"].as_str().expect("id").to_string();
+    let indicators = create_body["data"]["layout"]["indicators"]
+        .as_array()
+        .expect("indicators");
+    assert_eq!(indicators.len(), 2);
+    assert_eq!(indicators[0]["indicator_type"], "RSI"); // sort_order 2 before 10
+    assert_eq!(indicators[0]["sort_order"], json!(2));
+    assert_eq!(indicators[1]["indicator_type"], "EMA"); // uppercased
+    assert_eq!(indicators[1]["sort_order"], json!(10));
+
+    // List
+    let list_res = app.get("/api/v1/layouts").acting_as(&user).await;
+    list_res.assert_ok().assert_json_path("success", true);
+    let list_body: serde_json::Value = serde_json::from_str(&list_res.text()).expect("json");
+    let layouts = list_body["data"]["layouts"].as_array().expect("layouts");
+    assert_eq!(layouts.len(), 1);
+    assert_eq!(layouts[0]["id"], json!(layout_id));
+    assert_eq!(layouts[0]["indicators"].as_array().unwrap().len(), 2);
+
+    // Show returns indicators sorted by sort_order ASC
+    app.get(format!("/api/v1/layouts/{layout_id}"))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_json_path("data.layout.id", layout_id.clone())
+        .assert_json_path("data.layout.indicators.0.sort_order", 2)
+        .assert_json_path("data.layout.indicators.1.sort_order", 10);
+
+    // Cross-tenant show returns 404
+    app.get(format!("/api/v1/layouts/{layout_id}"))
+        .acting_as(&other)
+        .await
+        .assert_status(404);
+
+    // Update
+    let update_res = app
+        .put(format!("/api/v1/layouts/{layout_id}"))
+        .acting_as(&user)
+        .json(json!({
+            "name": "Renamed Layout",
+            "instrument_id": other_instrument.id,
+            "timeframe": "1h",
+            "settings": {"theme":"light","chartType":"candlestick","logScale":true},
+            "indicators": [
+                {
+                    "indicator_type": "SMA",
+                    "pane_index": 0,
+                    "params": {"period": 50},
+                    "style": {"color":"#3b82f6"},
+                    "is_visible": false
+                }
+            ]
+        }))
+        .await;
+    update_res
+        .assert_ok()
+        .assert_json_path("data.layout.name", "Renamed Layout")
+        .assert_json_path("data.layout.instrument_id", other_instrument.id)
+        .assert_json_path("data.layout.timeframe", "1h");
+
+    let update_body: serde_json::Value = serde_json::from_str(&update_res.text()).expect("json");
+    let updated_indicators = update_body["data"]["layout"]["indicators"]
+        .as_array()
+        .expect("indicators");
+    assert_eq!(updated_indicators.len(), 1);
+    assert_eq!(updated_indicators[0]["indicator_type"], "SMA");
+    assert_eq!(updated_indicators[0]["is_visible"], json!(false));
+
+    // Cross-tenant update returns 404
+    app.put(format!("/api/v1/layouts/{layout_id}"))
+        .acting_as(&other)
+        .json(json!({
+            "name": "Hack",
+            "instrument_id": other_instrument.id,
+            "timeframe": "1h",
+            "settings": {"theme":"x"},
+            "indicators": []
+        }))
+        .await
+        .assert_status(404);
+
+    // Cross-tenant delete returns 404
+    app.delete(format!("/api/v1/layouts/{layout_id}"))
+        .acting_as(&other)
+        .await
+        .assert_status(404);
+
+    // Owner delete
+    app.delete(format!("/api/v1/layouts/{layout_id}"))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_json_path("success", true)
+        .assert_json_path("data.deleted", true)
+        .assert_json_path("data.id", layout_id.clone());
+
+    // Gone
+    app.get(format!("/api/v1/layouts/{layout_id}"))
+        .acting_as(&user)
+        .await
+        .assert_status(404);
+
+    // Ensure it was actually deleted
+    let uuid = Uuid::parse_str(&layout_id).expect("uuid");
+    assert!(ChartLayout::find(uuid).await?.is_none());
+    let indicator_count = LayoutIndicator::query()
+        .filter(LayoutIndicator::layout_id.eq(uuid))
+        .count()
+        .await?;
+    assert_eq!(indicator_count, 0);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn chart_page_renders_inertia_props(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let instrument = Instrument::factory().binance().streaming().create().await?;
+    let non_streaming = Instrument::factory().binance().create().await?;
+    let layout = ChartLayout::factory()
+        .recycle(&user)
+        .recycle(&instrument)
+        .create()
+        .await?;
+    let _indicator = LayoutIndicator::factory().recycle(&layout).create().await?;
+
+    let res = app.get("/chart").acting_as(&user).await;
+    res.assert_status(200)
+        .assert_inertia()
+        .component("Chart/Index")
+        .has("instruments")
+        .has("instruments.0.tick_size")
+        .has("layouts")
+        .has("layouts.0.indicators")
+        .satisfies("instruments", |instruments: Vec<serde_json::Value>| {
+            !instruments.iter().any(|item| item["id"] == json!(non_streaming.id))
+        });
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn candle_pubsub_hub_fans_out_redis_messages(app: Application) -> laravel::Result<()> {
+    let _ = app; // ensure app context / redis config is initialized
+
+    let hub = CandlePubSubHub::global();
+    hub.ensure_redis_listener().await?;
+
+    let mut rx1 = hub.subscribe("candle:TESTPUBSUBBTCUSDT:1m").await;
+    let mut rx2 = hub.subscribe("candle:TESTPUBSUBBTCUSDT:1m").await;
+    let mut rx_other = hub.subscribe("candle:TESTPUBSUBETHUSDT:1m").await;
+
+    // Publish via Redis (hub listens on PSUBSCRIBE candle:*)
+    let payload = json!({
+        "symbol": "TESTPUBSUBBTCUSDT",
+        "tf": "1m",
+        "time": 1700000100_i64,
+        "open": "100.0",
+        "high": "101.0",
+        "low": "99.0",
+        "close": "100.5",
+        "volume": "12.0",
+        "is_closed": false
+    })
+    .to_string();
+
+    let _: usize = redis::default_connection()?
+        .publish("candle:TESTPUBSUBBTCUSDT:1m", &payload)
+        .await?;
+
+    let received_1 = tokio::time::timeout(std::time::Duration::from_secs(2), rx1.recv())
+        .await
+        .expect("timed out waiting for pubsub fanout on rx1")
+        .expect("broadcast receive on rx1");
+    let received_2 = tokio::time::timeout(std::time::Duration::from_secs(2), rx2.recv())
+        .await
+        .expect("timed out waiting for pubsub fanout on rx2")
+        .expect("broadcast receive on rx2");
+
+    assert!(rx_other.try_recv().is_err());
+
+    let msg_1: serde_json::Value = serde_json::from_str(&received_1).expect("json payload");
+    let msg_2: serde_json::Value = serde_json::from_str(&received_2).expect("json payload");
+    assert_eq!(msg_1["symbol"], "TESTPUBSUBBTCUSDT");
+    assert_eq!(msg_1["tf"], "1m");
+    assert_eq!(msg_1["time"], 1700000100_i64);
+    assert_eq!(msg_2, msg_1);
+
+    // Also verify ticker:* fanout on the same hub
+    let mut ticker_rx = hub.subscribe("ticker:TESTPUBSUBBTCUSDT").await;
+    let ticker_payload = json!({
+        "symbol": "TESTPUBSUBBTCUSDT",
+        "last_price": "95000.5",
+        "price_change": "1200.0",
+        "price_change_pct": "1.28",
+        "high_24h": "96000.0",
+        "low_24h": "93000.0",
+        "volume_24h": "10500.0",
+        "quote_volume_24h": "997500000.0",
+        "mark_price": "95005.0",
+        "funding_rate": "0.0001",
+        "next_funding_time": 1700006400000_i64,
+        "updated_at": 1700000100_i64
+    })
+    .to_string();
+
+    let _: usize = redis::default_connection()?
+        .publish("ticker:TESTPUBSUBBTCUSDT", &ticker_payload)
+        .await?;
+
+    let ticker_received = tokio::time::timeout(std::time::Duration::from_secs(2), ticker_rx.recv())
+        .await
+        .expect("timed out waiting for ticker pubsub fanout")
+        .expect("broadcast receive on ticker_rx");
+    let ticker_msg: serde_json::Value = serde_json::from_str(&ticker_received).expect("json");
+    assert_eq!(ticker_msg["symbol"], "TESTPUBSUBBTCUSDT");
+    assert_eq!(ticker_msg["last_price"], "95000.5");
+
+    Ok(())
+}

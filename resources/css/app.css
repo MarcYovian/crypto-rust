@@ -1,0 +1,237 @@
+@import 'tailwindcss';
+
+@source '../js';
+
+@source not '../../src';
+@source not '../../storage';
+@source not '../../target';
+
+:root {
+    color-scheme: dark;
+
+    /* === 1. Surfaces & Elevation === */
+    --color-bg-void: #07080c;
+    --color-bg-canvas: #0b0c10;
+    --color-bg-surface: #12131a;
+    --color-bg-surface-alt: #181a24;
+    --color-bg-elevated: #1f2130;
+    --color-bg-input: #111218;
+    --color-bg-overlay: rgba(24, 24, 38, 0.84);
+    --color-bg-scrim: rgba(5, 6, 10, 0.72);
+
+    /* === 2. Foreground / Typography === */
+    --color-text-primary: #f4f5fa;
+    --color-text-secondary: #a0a4b8;
+    --color-text-muted: #7e8299;
+    --color-text-disabled: #52566b;
+    --color-text-inverse: #090a0f;
+
+    /* === 3. Borders & Dividers === */
+    --color-border-subtle: rgba(255, 255, 255, 0.06);
+    --color-border-default: rgba(255, 255, 255, 0.09);
+    --color-border-strong: rgba(255, 255, 255, 0.16);
+    --color-border-accent: rgba(167, 139, 250, 0.38);
+
+    /* === 4. Brand Accent (Nebula Violet) === */
+    --color-accent-50: #f5f3ff;
+    --color-accent-200: #ddd6fe;
+    --color-accent-300: #b8a9ff;
+    --color-accent-400: #9b82ff;
+    --color-accent-500: #7c5cff;
+    --color-accent-600: #6d4aff;
+    --color-accent-700: #5b38eb;
+    --color-accent-subtle: rgba(124, 92, 255, 0.14);
+
+    /* === 5. Semantic Colors === */
+    --color-success-solid: #22e58b;
+    --color-success-text: #34d399;
+    --color-success-bg: rgba(34, 229, 139, 0.12);
+    --color-success-border: rgba(34, 229, 139, 0.28);
+    --color-success-glow: rgba(34, 229, 139, 0.16);
+
+    --color-danger-solid: #f43f5e;
+    --color-danger-text: #fb7185;
+    --color-danger-bg: rgba(244, 63, 94, 0.13);
+    --color-danger-border: rgba(244, 63, 94, 0.3);
+    --color-danger-glow: rgba(244, 63, 94, 0.16);
+
+    --color-warning-solid: #facc15;
+    --color-warning-text: #fbbf24;
+    --color-warning-bg: rgba(250, 204, 21, 0.12);
+    --color-warning-border: rgba(250, 204, 21, 0.28);
+    --color-warning-glow: rgba(250, 204, 21, 0.15);
+
+    --color-info-solid: #38bdf8;
+    --color-info-text: #67e8f9;
+    --color-info-bg: rgba(56, 189, 248, 0.12);
+    --color-info-border: rgba(56, 189, 248, 0.28);
+    --color-info-glow: rgba(56, 189, 248, 0.14);
+
+    /* === 6. Gradients & Glows === */
+    --gradient-card: linear-gradient(180deg, rgba(255, 255, 255, 0.03) 0%, rgba(255, 255, 255, 0.008) 100%);
+    --gradient-nebula-card:
+        radial-gradient(
+            ellipse 85% 60% at 50% 105%,
+            rgba(124, 92, 255, 0.26) 0%,
+            rgba(88, 62, 196, 0.09) 48%,
+            rgba(18, 19, 26, 0) 78%
+        ),
+        linear-gradient(180deg, #12131c 0%, #0e0f18 100%);
+    --gradient-nav-active: linear-gradient(180deg, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0.03) 100%);
+    --gradient-btn-primary: linear-gradient(180deg, #7b5cff 0%, #6541fa 100%);
+    --gradient-chart-area: linear-gradient(180deg, rgba(124, 92, 255, 0.32) 0%, rgba(124, 92, 255, 0) 100%);
+
+    /* === 7. Shadows & Blur === */
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+    --shadow-elevated: 0 8px 24px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    --shadow-floating: 0 16px 40px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.1);
+    --shadow-glow-accent: 0 0 20px rgba(124, 92, 255, 0.32);
+    --shadow-glow-node: 0 0 0 4px rgba(167, 139, 250, 0.25), 0 0 14px rgba(167, 139, 250, 0.65);
+    --focus-ring: 0 0 0 2px #0b0c10, 0 0 0 4px #9b82ff;
+    --blur-overlay: 12px;
+    --blur-popover: 16px;
+
+    /* === 8. Layout & Radii === */
+    --sidebar-width: 15rem;
+    --topbar-height: 4.5rem;
+    --radius-xs: 4px;
+    --radius-sm: 8px;
+    --radius-md: 10px;
+    --radius-lg: 12px;
+    --radius-xl: 16px;
+    --radius-2xl: 20px;
+    --radius-full: 9999px;
+
+    /* === 9. Motion & Transitions === */
+    --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+    --ease-decelerate: cubic-bezier(0, 0, 0.2, 1);
+    --duration-fast: 120ms;
+    --duration-base: 180ms;
+    --duration-slow: 260ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    :root {
+        --duration-fast: 0.01ms;
+        --duration-base: 0.01ms;
+        --duration-slow: 0.01ms;
+    }
+}
+
+@theme {
+    /* Typography */
+    --font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+    /* Surfaces */
+    --color-void: #07080c;
+    --color-canvas: #0b0c10;
+    --color-surface: #12131a;
+    --color-surface-alt: #181a24;
+    --color-elevated: #1f2130;
+    --color-input: #111218;
+
+    /* Text */
+    --color-fg-primary: #f4f5fa;
+    --color-fg-secondary: #a0a4b8;
+    --color-fg-muted: #7e8299;
+    --color-fg-disabled: #52566b;
+    --color-fg-inverse: #090a0f;
+
+    /* Brand Accent */
+    --color-accent-300: #b8a9ff;
+    --color-accent-400: #9b82ff;
+    --color-accent-500: #7c5cff;
+    --color-accent-600: #6d4aff;
+    --color-accent-700: #5b38eb;
+
+    /* Semantic */
+    --color-success: #22e58b;
+    --color-success-text: #34d399;
+    --color-danger: #f43f5e;
+    --color-danger-text: #fb7185;
+    --color-warning: #facc15;
+    --color-warning-text: #fbbf24;
+    --color-info: #38bdf8;
+    --color-info-text: #67e8f9;
+
+    /* Radii */
+    --radius-badge: 10px;
+    --radius-control: 12px;
+    --radius-card: 18px;
+    --radius-panel: 20px;
+
+    /* Shadows */
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+    --shadow-elevated: 0 8px 24px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    --shadow-floating: 0 16px 40px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.1);
+    --shadow-glow-accent: 0 0 20px rgba(124, 92, 255, 0.32);
+}
+
+@layer base {
+    html {
+        background-color: var(--color-bg-canvas);
+        color: var(--color-text-primary);
+        font-family: var(--font-sans);
+    }
+
+    *:focus-visible {
+        outline: 2px solid var(--color-accent-400);
+        outline-offset: 2px;
+    }
+}
+
+@layer components {
+    .obsidian-card {
+        background-color: var(--color-bg-surface);
+        background-image: var(--gradient-card);
+        border: 1px solid var(--color-border-subtle);
+        border-radius: var(--radius-xl);
+        box-shadow: var(--shadow-card);
+    }
+
+    .nebula-card {
+        background-image: var(--gradient-nebula-card);
+        border: 1px solid var(--color-border-default);
+        border-radius: var(--radius-2xl);
+        box-shadow: var(--shadow-card);
+    }
+
+    .glass-overlay {
+        background-color: var(--color-bg-overlay);
+        backdrop-filter: blur(var(--blur-overlay)) saturate(130%);
+        border: 1px solid var(--color-border-strong);
+        box-shadow: var(--shadow-floating);
+    }
+
+    .tabular-metric {
+        font-variant-numeric: tabular-nums lining-nums;
+        letter-spacing: -0.025em;
+    }
+
+    .nav-item-active {
+        background-image: var(--gradient-nav-active);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    }
+
+    .btn-nebula-primary {
+        background-image: var(--gradient-btn-primary);
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        color: #ffffff;
+        transition:
+            background-color var(--duration-fast) var(--ease-standard),
+            box-shadow var(--duration-fast) var(--ease-standard),
+            transform 80ms ease-out;
+    }
+
+    .btn-nebula-primary:hover:not(:disabled) {
+        background-image: none;
+        background-color: var(--color-accent-700);
+        box-shadow: var(--shadow-glow-accent);
+    }
+
+    .btn-nebula-primary:active:not(:disabled) {
+        transform: scale(0.98);
+    }
+}

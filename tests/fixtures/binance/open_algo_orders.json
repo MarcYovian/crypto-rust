@@ -1,0 +1,26 @@
+[
+  {
+    "algoId": 2146760,
+    "clientAlgoId": "CR_TRD1_SL",
+    "algoType": "CONDITIONAL",
+    "orderType": "STOP_MARKET",
+    "symbol": "BTCUSDT",
+    "side": "SELL",
+    "positionSide": "BOTH",
+    "timeInForce": "GTC",
+    "quantity": "0.015",
+    "algoStatus": "NEW",
+    "actualOrderId": "",
+    "actualPrice": "0.00000",
+    "actualQty": "0.000",
+    "triggerPrice": "62500.0",
+    "price": "0.00",
+    "workingType": "MARK_PRICE",
+    "priceProtect": true,
+    "reduceOnly": true,
+    "closePosition": false,
+    "createTime": 1767300002000,
+    "updateTime": 1767300002000,
+    "triggerTime": 0
+  }
+]

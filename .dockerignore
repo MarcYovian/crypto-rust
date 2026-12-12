@@ -1,0 +1,10 @@
+target/
+node_modules/
+public/build/
+bootstrap/ssr/
+.git/
+.gitignore
+.env
+.env.*
+!.env.example
+storage/logs/*

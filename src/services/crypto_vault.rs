@@ -1,0 +1,640 @@
+use std::fmt;
+
+use aes_gcm::aead::AeadInPlace;
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce, Tag};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use hkdf::Hkdf;
+use hmac::Hmac;
+use pbkdf2::pbkdf2_hmac;
+use rand::RngCore;
+use rand::rngs::OsRng;
+use sha2::Sha256;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::config::services::Vault as VaultConfig;
+
+pub const ENCRYPTION_VERSION_V2: i16 = 2;
+pub const DEFAULT_PBKDF2_ITERATIONS: u32 = 600_000;
+const SALT_LEN: usize = 32;
+const IV_LEN: usize = 12;
+const AUTH_TAG_LEN: usize = 16;
+const DERIVED_KEY_LEN: usize = 32;
+const TEST_FALLBACK_MASTER_KEY: &[u8] = b"crypto-rust-test-vault-master-key-v2-32bytes";
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretString(Zeroizing<String>);
+
+impl SecretString {
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(Zeroizing::new(value.into()))
+    }
+
+    #[must_use]
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl From<String> for SecretString {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<&str> for SecretString {
+    fn from(value: &str) -> Self {
+        Self::new(value)
+    }
+}
+
+impl AsRef<str> for SecretString {
+    fn as_ref(&self) -> &str {
+        self.expose_secret()
+    }
+}
+
+impl Zeroize for SecretString {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct EncryptedCredentials {
+    pub api_key_masked: String,
+    pub encrypted_api_key: String,
+    pub encrypted_api_secret: String,
+    pub encrypted_passphrase: Option<String>,
+    pub api_key_iv: String,
+    pub api_secret_iv: String,
+    pub passphrase_iv: Option<String>,
+    pub api_key_auth_tag: String,
+    pub api_secret_auth_tag: String,
+    pub passphrase_auth_tag: Option<String>,
+    pub key_salt: String,
+    pub encryption_version: i16,
+}
+
+impl fmt::Debug for EncryptedCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EncryptedCredentials")
+            .field("api_key_masked", &self.api_key_masked)
+            .field("encryption_version", &self.encryption_version)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct DecryptedCredentials {
+    pub api_key: SecretString,
+    pub api_secret: SecretString,
+    pub passphrase: Option<SecretString>,
+}
+
+impl fmt::Debug for DecryptedCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecryptedCredentials")
+            .field("api_key", &self.api_key)
+            .field("api_secret", &self.api_secret)
+            .field("passphrase", &self.passphrase)
+            .finish()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum VaultError {
+    #[error("Vault master key is not configured")]
+    MissingMasterKey,
+
+    #[error("Vault master key is invalid: {0}")]
+    InvalidMasterKey(String),
+
+    #[error("Invalid vault key derivation iteration count")]
+    InvalidIterations,
+
+    #[error("Unsupported credential encryption version: {0}")]
+    UnsupportedVersion(i16),
+
+    #[error("Malformed encrypted credential payload: {0}")]
+    MalformedPayload(String),
+
+    #[error("AES-256-GCM encryption failed")]
+    EncryptionFailed,
+
+    #[error("AES-256-GCM decryption failed")]
+    DecryptionFailed,
+}
+
+pub struct CryptoVault {
+    master_key: Zeroizing<Vec<u8>>,
+    pbkdf2_iterations: u32,
+}
+
+impl fmt::Debug for CryptoVault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CryptoVault")
+            .field("master_key", &"[REDACTED]")
+            .field("pbkdf2_iterations", &self.pbkdf2_iterations)
+            .finish()
+    }
+}
+
+impl CryptoVault {
+    pub fn from_env() -> Result<Self, VaultError> {
+        let master_key = resolve_master_key()?;
+        let pbkdf2_iterations = resolve_pbkdf2_iterations()?;
+        Self::new(master_key, pbkdf2_iterations)
+    }
+
+    pub fn new(master_key: Vec<u8>, pbkdf2_iterations: u32) -> Result<Self, VaultError> {
+        if master_key.is_empty() {
+            return Err(VaultError::MissingMasterKey);
+        }
+        if pbkdf2_iterations == 0 {
+            return Err(VaultError::InvalidIterations);
+        }
+
+        Ok(Self {
+            master_key: Zeroizing::new(master_key),
+            pbkdf2_iterations,
+        })
+    }
+
+    pub fn encrypt_credentials(
+        user_id: u64,
+        api_key: &SecretString,
+        api_secret: &SecretString,
+        passphrase: Option<&SecretString>,
+    ) -> Result<EncryptedCredentials, VaultError> {
+        Self::from_env()?.encrypt_for_user(user_id, api_key, api_secret, passphrase)
+    }
+
+    pub fn decrypt_credentials(
+        user_id: u64,
+        encrypted: &EncryptedCredentials,
+    ) -> Result<DecryptedCredentials, VaultError> {
+        Self::from_env()?.decrypt_for_user(user_id, encrypted)
+    }
+
+    pub fn encrypt_for_user(
+        &self,
+        user_id: u64,
+        api_key: &SecretString,
+        api_secret: &SecretString,
+        passphrase: Option<&SecretString>,
+    ) -> Result<EncryptedCredentials, VaultError> {
+        let mut salt = [0u8; SALT_LEN];
+        OsRng.fill_bytes(&mut salt);
+
+        let derived_master = self.derive_master_key(&salt);
+        let aad = format!("user:{user_id}");
+
+        let api_key_iv = generate_distinct_iv(&[])?;
+        let api_secret_iv = generate_distinct_iv(&[api_key_iv])?;
+
+        let (encrypted_api_key, api_key_tag) = encrypt_field(
+            &derived_master,
+            &salt,
+            b"api_key",
+            &api_key_iv,
+            aad.as_bytes(),
+            api_key.expose_secret().as_bytes(),
+        )?;
+        let (encrypted_api_secret, api_secret_tag) = encrypt_field(
+            &derived_master,
+            &salt,
+            b"api_secret",
+            &api_secret_iv,
+            aad.as_bytes(),
+            api_secret.expose_secret().as_bytes(),
+        )?;
+
+        let (encrypted_passphrase, passphrase_iv, passphrase_auth_tag) = match passphrase {
+            Some(pass) => {
+                let iv = generate_distinct_iv(&[api_key_iv, api_secret_iv])?;
+                let (ct, tag) = encrypt_field(
+                    &derived_master,
+                    &salt,
+                    b"passphrase",
+                    &iv,
+                    aad.as_bytes(),
+                    pass.expose_secret().as_bytes(),
+                )?;
+                (Some(ct), Some(BASE64.encode(iv)), Some(tag))
+            }
+            None => (None, None, None),
+        };
+
+        Ok(EncryptedCredentials {
+            api_key_masked: mask_api_key(api_key.expose_secret()),
+            encrypted_api_key,
+            encrypted_api_secret,
+            encrypted_passphrase,
+            api_key_iv: BASE64.encode(api_key_iv),
+            api_secret_iv: BASE64.encode(api_secret_iv),
+            passphrase_iv,
+            api_key_auth_tag: api_key_tag,
+            api_secret_auth_tag: api_secret_tag,
+            passphrase_auth_tag,
+            key_salt: BASE64.encode(salt),
+            encryption_version: ENCRYPTION_VERSION_V2,
+        })
+    }
+
+    pub fn decrypt_for_user(
+        &self,
+        user_id: u64,
+        encrypted: &EncryptedCredentials,
+    ) -> Result<DecryptedCredentials, VaultError> {
+        if encrypted.encryption_version != ENCRYPTION_VERSION_V2 {
+            return Err(VaultError::UnsupportedVersion(encrypted.encryption_version));
+        }
+
+        let salt = decode_fixed::<SALT_LEN>(&encrypted.key_salt, "key_salt")?;
+        let derived_master = self.derive_master_key(&salt);
+        let aad = format!("user:{user_id}");
+
+        let api_key = decrypt_field(
+            &derived_master,
+            &salt,
+            b"api_key",
+            &encrypted.encrypted_api_key,
+            &encrypted.api_key_iv,
+            &encrypted.api_key_auth_tag,
+            aad.as_bytes(),
+        )?;
+
+        let api_secret = decrypt_field(
+            &derived_master,
+            &salt,
+            b"api_secret",
+            &encrypted.encrypted_api_secret,
+            &encrypted.api_secret_iv,
+            &encrypted.api_secret_auth_tag,
+            aad.as_bytes(),
+        )?;
+
+        let passphrase = match (
+            &encrypted.encrypted_passphrase,
+            &encrypted.passphrase_iv,
+            &encrypted.passphrase_auth_tag,
+        ) {
+            (Some(ct), Some(iv), Some(tag)) => Some(decrypt_field(
+                &derived_master,
+                &salt,
+                b"passphrase",
+                ct,
+                iv,
+                tag,
+                aad.as_bytes(),
+            )?),
+            (None, None, None) => None,
+            _ => {
+                return Err(VaultError::MalformedPayload(
+                    "passphrase ciphertext, iv, and auth_tag must all be present or absent".into(),
+                ));
+            }
+        };
+
+        Ok(DecryptedCredentials {
+            api_key,
+            api_secret,
+            passphrase,
+        })
+    }
+
+    fn derive_master_key(&self, salt: &[u8; SALT_LEN]) -> Zeroizing<[u8; DERIVED_KEY_LEN]> {
+        let mut derived = Zeroizing::new([0u8; DERIVED_KEY_LEN]);
+        pbkdf2_hmac::<Sha256>(&self.master_key, salt, self.pbkdf2_iterations, &mut *derived);
+        derived
+    }
+}
+
+#[must_use]
+pub fn mask_api_key(key: &str) -> String {
+    let trimmed = key.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let len = chars.len();
+
+    if len > 8 {
+        let prefix: String = chars[..4].iter().collect();
+        let suffix: String = chars[len - 4..].iter().collect();
+        format!("{prefix}...{suffix}")
+    } else if len >= 4 {
+        let prefix: String = chars[..2].iter().collect();
+        let suffix: String = chars[len - 2..].iter().collect();
+        format!("{prefix}...{suffix}")
+    } else {
+        "****".to_owned()
+    }
+}
+
+fn resolve_master_key() -> Result<Vec<u8>, VaultError> {
+    if let Some(raw) = non_empty_env("VAULT_MASTER_KEY") {
+        return decode_master_key(&raw);
+    }
+
+    if laravel::context::Context::current().is_some() {
+        let config = laravel::config();
+        let vault = config.section::<VaultConfig>();
+        if let Some(raw) = vault.master_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return decode_master_key(raw);
+        }
+        if let Some(raw) = config.app.key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return decode_master_key(raw);
+        }
+    }
+
+    if let Some(raw) = non_empty_env("APP_KEY") {
+        return decode_master_key(&raw);
+    }
+
+    if is_test_environment() {
+        return Ok(TEST_FALLBACK_MASTER_KEY.to_vec());
+    }
+
+    Err(VaultError::MissingMasterKey)
+}
+
+fn resolve_pbkdf2_iterations() -> Result<u32, VaultError> {
+    if let Some(raw) = non_empty_env("VAULT_PBKDF2_ITERATIONS") {
+        let parsed = raw.parse::<u32>().map_err(|_| VaultError::InvalidIterations)?;
+        if parsed == 0 {
+            return Err(VaultError::InvalidIterations);
+        }
+        return Ok(parsed);
+    }
+
+    if laravel::context::Context::current().is_some() {
+        let iterations = laravel::config().section::<VaultConfig>().pbkdf2_iterations;
+        if iterations == 0 {
+            return Err(VaultError::InvalidIterations);
+        }
+        return Ok(iterations);
+    }
+
+    Ok(DEFAULT_PBKDF2_ITERATIONS)
+}
+
+fn is_test_environment() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    if std::env::var("APP_ENV")
+        .map(|val| val.eq_ignore_ascii_case("testing"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    laravel::context::Context::current().is_some()
+        && matches!(laravel::config().app.env, laravel::config::app::Environment::Testing)
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+fn decode_master_key(raw: &str) -> Result<Vec<u8>, VaultError> {
+    if let Some(encoded) = raw.strip_prefix("base64:") {
+        let decoded = BASE64
+            .decode(encoded.trim())
+            .map_err(|err| VaultError::InvalidMasterKey(err.to_string()))?;
+        if decoded.is_empty() {
+            return Err(VaultError::InvalidMasterKey("decoded key is empty".into()));
+        }
+        return Ok(decoded);
+    }
+
+    let bytes = raw.as_bytes().to_vec();
+    if bytes.is_empty() {
+        return Err(VaultError::MissingMasterKey);
+    }
+    Ok(bytes)
+}
+
+fn generate_distinct_iv(existing: &[[u8; IV_LEN]]) -> Result<[u8; IV_LEN], VaultError> {
+    for _ in 0..16 {
+        let mut iv = [0u8; IV_LEN];
+        OsRng.fill_bytes(&mut iv);
+        if !existing.contains(&iv) {
+            return Ok(iv);
+        }
+    }
+    Err(VaultError::EncryptionFailed)
+}
+
+fn derive_field_key(
+    master_derived: &[u8; DERIVED_KEY_LEN],
+    salt: &[u8; SALT_LEN],
+    field_info: &[u8],
+) -> Result<Zeroizing<[u8; DERIVED_KEY_LEN]>, VaultError> {
+    let hk = Hkdf::<Sha256>::new(Some(salt), master_derived);
+    let mut field_key = Zeroizing::new([0u8; DERIVED_KEY_LEN]);
+    hk.expand(field_info, &mut *field_key)
+        .map_err(|_| VaultError::EncryptionFailed)?;
+    Ok(field_key)
+}
+
+fn encrypt_field(
+    master_derived: &[u8; DERIVED_KEY_LEN],
+    salt: &[u8; SALT_LEN],
+    field_info: &[u8],
+    iv: &[u8; IV_LEN],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<(String, String), VaultError> {
+    let field_key = derive_field_key(master_derived, salt, field_info)?;
+    let cipher = Aes256Gcm::new_from_slice(&*field_key).map_err(|_| VaultError::EncryptionFailed)?;
+    let nonce = Nonce::from(*iv);
+
+    let mut buffer = Zeroizing::new(plaintext.to_vec());
+    let tag = cipher
+        .encrypt_in_place_detached(&nonce, aad, &mut buffer)
+        .map_err(|_| VaultError::EncryptionFailed)?;
+
+    let tag_bytes: [u8; AUTH_TAG_LEN] = tag.into();
+    Ok((BASE64.encode(&*buffer), BASE64.encode(tag_bytes)))
+}
+
+fn decrypt_field(
+    master_derived: &[u8; DERIVED_KEY_LEN],
+    salt: &[u8; SALT_LEN],
+    field_info: &[u8],
+    ciphertext_b64: &str,
+    iv_b64: &str,
+    tag_b64: &str,
+    aad: &[u8],
+) -> Result<SecretString, VaultError> {
+    let field_key = derive_field_key(master_derived, salt, field_info)?;
+    let cipher = Aes256Gcm::new_from_slice(&*field_key).map_err(|_| VaultError::DecryptionFailed)?;
+
+    let iv = decode_fixed::<IV_LEN>(iv_b64, "iv")?;
+    let tag_bytes = decode_fixed::<AUTH_TAG_LEN>(tag_b64, "auth_tag")?;
+    let mut buffer = Zeroizing::new(
+        BASE64
+            .decode(ciphertext_b64)
+            .map_err(|err| VaultError::MalformedPayload(format!("ciphertext base64: {err}")))?,
+    );
+
+    let nonce = Nonce::from(iv);
+    let tag = Tag::from(tag_bytes);
+
+    cipher
+        .decrypt_in_place_detached(&nonce, aad, &mut buffer, &tag)
+        .map_err(|_| VaultError::DecryptionFailed)?;
+
+    let text = Zeroizing::new(
+        String::from_utf8(std::mem::take(&mut *buffer))
+            .map_err(|err| VaultError::MalformedPayload(format!("utf8: {err}")))?,
+    );
+
+    Ok(SecretString::new(text.as_str()))
+}
+
+fn decode_fixed<const N: usize>(b64: &str, label: &str) -> Result<[u8; N], VaultError> {
+    let bytes = BASE64
+        .decode(b64)
+        .map_err(|err| VaultError::MalformedPayload(format!("{label} base64: {err}")))?;
+    bytes
+        .try_into()
+        .map_err(|_| VaultError::MalformedPayload(format!("{label} must be {N} bytes")))
+}
+
+// Keep `hmac` explicitly referenced so crypto primitives stay aligned with PBKDF2-HMAC-SHA256.
+#[allow(dead_code)]
+type _HmacSha256 = Hmac<Sha256>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_vault() -> CryptoVault {
+        CryptoVault::new(b"unit-test-master-key-32-bytes-long!".to_vec(), 1_000).expect("test vault should initialize")
+    }
+
+    #[test]
+    fn secret_string_debug_is_redacted() {
+        let secret = SecretString::new("super-sensitive-api-secret-value");
+        assert_eq!(format!("{secret:?}"), "[REDACTED]");
+        assert_eq!(secret.expose_secret(), "super-sensitive-api-secret-value");
+    }
+
+    #[test]
+    fn mask_api_key_formats_prefix_and_suffix() {
+        assert_eq!(mask_api_key("xK9pAbCdEfGh8mQz"), "xK9p...8mQz");
+        assert_eq!(mask_api_key("12345678"), "12...78");
+        assert_eq!(mask_api_key("abc"), "****");
+    }
+
+    #[test]
+    fn encrypt_decrypt_roundtrip_with_and_without_passphrase() {
+        let vault = test_vault();
+        let api_key = SecretString::new("xK9pValidBinanceApiKey1234568mQz");
+        let api_secret = SecretString::new("secret-value-for-signing-orders-999");
+        let passphrase = SecretString::new("okx-passphrase-42");
+
+        let encrypted = vault
+            .encrypt_for_user(42, &api_key, &api_secret, Some(&passphrase))
+            .expect("encryption with passphrase should succeed");
+
+        assert_eq!(encrypted.encryption_version, 2);
+        assert_eq!(encrypted.api_key_masked, "xK9p...8mQz");
+        assert_ne!(encrypted.api_key_iv, encrypted.api_secret_iv);
+        assert_ne!(encrypted.passphrase_iv.as_deref(), Some(encrypted.api_key_iv.as_str()));
+        assert_ne!(
+            encrypted.passphrase_iv.as_deref(),
+            Some(encrypted.api_secret_iv.as_str())
+        );
+
+        let decrypted = vault
+            .decrypt_for_user(42, &encrypted)
+            .expect("decryption with matching user_id should succeed");
+
+        assert_eq!(decrypted.api_key.expose_secret(), api_key.expose_secret());
+        assert_eq!(decrypted.api_secret.expose_secret(), api_secret.expose_secret());
+        assert_eq!(
+            decrypted.passphrase.as_ref().map(SecretString::expose_secret),
+            Some("okx-passphrase-42")
+        );
+
+        let encrypted_no_pass = vault
+            .encrypt_for_user(42, &api_key, &api_secret, None)
+            .expect("encryption without passphrase should succeed");
+        assert!(encrypted_no_pass.encrypted_passphrase.is_none());
+        assert!(encrypted_no_pass.passphrase_iv.is_none());
+        assert!(encrypted_no_pass.passphrase_auth_tag.is_none());
+        assert_ne!(encrypted_no_pass.api_key_iv, encrypted_no_pass.api_secret_iv);
+
+        let decrypted_no_pass = vault
+            .decrypt_for_user(42, &encrypted_no_pass)
+            .expect("decryption without passphrase should succeed");
+        assert!(decrypted_no_pass.passphrase.is_none());
+    }
+
+    #[test]
+    fn wrong_user_id_aad_fails_decryption() {
+        let vault = test_vault();
+        let api_key = SecretString::new("xK9pValidApiKey8mQz");
+        let api_secret = SecretString::new("very-secret-api-secret");
+
+        let encrypted = vault
+            .encrypt_for_user(100, &api_key, &api_secret, None)
+            .expect("encryption should succeed");
+
+        let err = vault
+            .decrypt_for_user(101, &encrypted)
+            .expect_err("wrong user_id AAD must reject decryption");
+        assert!(matches!(err, VaultError::DecryptionFailed));
+    }
+
+    #[test]
+    fn encrypt_produces_distinct_salts_and_ivs_across_calls() {
+        let vault = test_vault();
+        let api_key = SecretString::new("xK9pValidApiKey8mQz");
+        let api_secret = SecretString::new("very-secret-api-secret");
+
+        let first = vault
+            .encrypt_for_user(1, &api_key, &api_secret, None)
+            .expect("first encrypt");
+        let second = vault
+            .encrypt_for_user(1, &api_key, &api_secret, None)
+            .expect("second encrypt");
+
+        assert_ne!(first.key_salt, second.key_salt);
+        assert_ne!(first.api_key_iv, second.api_key_iv);
+        assert_ne!(first.api_secret_iv, second.api_secret_iv);
+        assert_ne!(first.encrypted_api_key, second.encrypted_api_key);
+        assert_ne!(first.encrypted_api_secret, second.encrypted_api_secret);
+    }
+
+    #[test]
+    fn static_encrypt_decrypt_roundtrip_uses_env_or_test_fallback() {
+        let api_key = SecretString::new("mockValidKey12345678");
+        let api_secret = SecretString::new("mockValidSecret12345678");
+
+        // Ensure default 600_000 iterations or test env works via static API too
+        let encrypted = CryptoVault::encrypt_credentials(77, &api_key, &api_secret, None)
+            .expect("static encrypt_credentials should succeed");
+        let decrypted =
+            CryptoVault::decrypt_credentials(77, &encrypted).expect("static decrypt_credentials should succeed");
+
+        assert_eq!(decrypted.api_key.expose_secret(), api_key.expose_secret());
+        assert_eq!(decrypted.api_secret.expose_secret(), api_secret.expose_secret());
+    }
+}

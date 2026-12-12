@@ -1,0 +1,13 @@
+{
+  "ipRestrict": false,
+  "createTime": 1700000000000,
+  "enableInternalTransfer": false,
+  "enableFutures": true,
+  "enablePortfolioMarginTrading": false,
+  "enableVanillaOptions": false,
+  "permitsUniversalTransfer": false,
+  "enableReading": true,
+  "enableSpotAndMarginTrading": true,
+  "enableWithdrawals": false,
+  "enableMargin": false
+}

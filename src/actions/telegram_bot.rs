@@ -1,0 +1,937 @@
+use std::str::FromStr;
+
+use laravel::db;
+use laravel::numeric::Decimal as LaravelDecimal;
+use laravel::str::Uuid;
+use laravel::time::ToSpan;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::actions::execution;
+use crate::actions::{credentials, lifecycle, settings, telegram as linking};
+use crate::exchange::registry::ConnectorRegistry;
+use crate::models::{Trade, User, UserTelegramIdentity, UserTradingProfile};
+use crate::services::crypto_vault::{CryptoVault, EncryptedCredentials, SecretString};
+use crate::services::telegram as tg;
+
+const MENU_STATUS: &str = "📊 Status & Saldo";
+const MENU_POSITIONS: &str = "📈 Posisi Aktif";
+const MENU_SETUP: &str = "🔑 Setup Exchange API";
+const MENU_RISK: &str = "⚙️ Pengaturan Risiko";
+const MENU_PAUSE: &str = "⏸ Pause / Resume";
+const MENU_HELP: &str = "❓ Bantuan";
+
+const STATE_TTL_SECS: i64 = 600;
+const ONBOARDING_KEY_TTL_SECS: i64 = 180;
+
+const FLOW_API_KEY: &str = "api_key";
+const FLOW_API_SECRET: &str = "api_secret";
+
+#[derive(Debug, Deserialize)]
+struct UpdatePayload {
+    #[serde(default)]
+    message: Option<MessagePayload>,
+    #[serde(default)]
+    callback_query: Option<CallbackQueryPayload>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MessagePayload {
+    #[serde(default)]
+    message_id: i64,
+    #[serde(default)]
+    from: Option<FromPayload>,
+    chat: ChatPayload,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CallbackQueryPayload {
+    id: String,
+    #[serde(default)]
+    from: Option<FromPayload>,
+    #[serde(default)]
+    message: Option<CallbackMessagePayload>,
+    #[serde(default)]
+    data: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CallbackMessagePayload {
+    chat: ChatPayload,
+}
+
+#[derive(Debug, Deserialize)]
+struct FromPayload {
+    id: i64,
+    #[serde(default)]
+    is_bot: Option<bool>,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    first_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatPayload {
+    id: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WizardState {
+    flow: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredCredentials {
+    api_key_masked: String,
+    encrypted_api_key: String,
+    encrypted_api_secret: String,
+    encrypted_passphrase: Option<String>,
+    api_key_iv: String,
+    api_secret_iv: String,
+    passphrase_iv: Option<String>,
+    api_key_auth_tag: String,
+    api_secret_auth_tag: String,
+    passphrase_auth_tag: Option<String>,
+    key_salt: String,
+    encryption_version: i16,
+}
+
+impl From<&EncryptedCredentials> for StoredCredentials {
+    fn from(value: &EncryptedCredentials) -> Self {
+        Self {
+            api_key_masked: value.api_key_masked.clone(),
+            encrypted_api_key: value.encrypted_api_key.clone(),
+            encrypted_api_secret: value.encrypted_api_secret.clone(),
+            encrypted_passphrase: value.encrypted_passphrase.clone(),
+            api_key_iv: value.api_key_iv.clone(),
+            api_secret_iv: value.api_secret_iv.clone(),
+            passphrase_iv: value.passphrase_iv.clone(),
+            api_key_auth_tag: value.api_key_auth_tag.clone(),
+            api_secret_auth_tag: value.api_secret_auth_tag.clone(),
+            passphrase_auth_tag: value.passphrase_auth_tag.clone(),
+            key_salt: value.key_salt.clone(),
+            encryption_version: value.encryption_version,
+        }
+    }
+}
+
+impl From<StoredCredentials> for EncryptedCredentials {
+    fn from(value: StoredCredentials) -> Self {
+        Self {
+            api_key_masked: value.api_key_masked,
+            encrypted_api_key: value.encrypted_api_key,
+            encrypted_api_secret: value.encrypted_api_secret,
+            encrypted_passphrase: value.encrypted_passphrase,
+            api_key_iv: value.api_key_iv,
+            api_secret_iv: value.api_secret_iv,
+            passphrase_iv: value.passphrase_iv,
+            api_key_auth_tag: value.api_key_auth_tag,
+            api_secret_auth_tag: value.api_secret_auth_tag,
+            passphrase_auth_tag: value.passphrase_auth_tag,
+            key_salt: value.key_salt,
+            encryption_version: value.encryption_version,
+        }
+    }
+}
+
+#[derive(Debug, db::FromRow)]
+struct TradeSummaryRow {
+    id: Uuid,
+    ticker: String,
+    side: String,
+    status: String,
+    remaining_qty: LaravelDecimal,
+    current_stop_loss: LaravelDecimal,
+    executed_entry: Option<LaravelDecimal>,
+    planned_entry: LaravelDecimal,
+}
+
+/// Entry point invoked by the queued `ProcessTelegramUpdate` job.
+pub async fn handle_update(payload: Value) -> laravel::Result<()> {
+    let update: UpdatePayload = serde_json::from_value(payload)?;
+
+    if let Some(callback) = update.callback_query {
+        return handle_callback(callback).await;
+    }
+
+    if let Some(message) = update.message {
+        return handle_message(message).await;
+    }
+
+    Ok(())
+}
+
+async fn handle_message(message: MessagePayload) -> laravel::Result<()> {
+    let Some(from) = message.from else {
+        return Ok(());
+    };
+    if from.is_bot == Some(true) {
+        return Ok(());
+    }
+    let Some(text) = message.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(());
+    };
+    let chat_id = message.chat.id;
+
+    let (command, argument) = match text.split_once(char::is_whitespace) {
+        Some((cmd, rest)) => (cmd, Some(rest.trim())),
+        None => (text, None),
+    };
+
+    if is_command(command, "/start") {
+        return handle_start(&from, chat_id, argument).await;
+    }
+
+    if is_command(command, "/unlink") {
+        match linking::unlink_by_telegram_user_id(from.id).await {
+            Ok(true) => reply(chat_id, "✅ Akun Telegram Anda berhasil di-unlink.").await?,
+            Ok(false) => reply(chat_id, "ℹ️ Akun Telegram ini belum terhubung.").await?,
+            Err(err) => {
+                tracing::warn!(telegram_user_id = from.id, error = %err, "Unlink failed");
+                reply(chat_id, "❌ Gagal memproses unlink. Coba lagi nanti.").await?;
+            }
+        }
+        return Ok(());
+    }
+
+    let Some((user, identity)) = resolve_user(from.id).await? else {
+        reply(
+            chat_id,
+            "👋 Kirim <code>/start</code> untuk membuat akun CryptoRust otomatis, atau hubungkan dari dashboard web.",
+        )
+        .await?;
+        return Ok(());
+    };
+    let _ = identity;
+
+    if let Some(state) = get_state(user.id).await? {
+        return handle_wizard(&user, chat_id, message.message_id, text, state).await;
+    }
+
+    match text {
+        MENU_STATUS => show_status(&user, chat_id).await,
+        MENU_POSITIONS => show_positions(&user, chat_id).await,
+        MENU_SETUP => begin_onboarding(&user, chat_id).await,
+        MENU_RISK => show_risk_menu(&user, chat_id).await,
+        MENU_PAUSE => toggle_pause(&user, chat_id).await,
+        MENU_HELP => show_help(chat_id).await,
+        _ => {
+            reply(chat_id, "Pilih menu di bawah ini atau ketik /start.").await?;
+            send_main_menu(chat_id).await
+        }
+    }
+}
+
+async fn handle_start(from: &FromPayload, chat_id: i64, argument: Option<&str>) -> laravel::Result<()> {
+    if let Some(token) = argument.map(str::trim).filter(|t| !t.is_empty()) {
+        match linking::consume_linking_token(token, from.id, chat_id, from.username.as_deref()).await {
+            Ok(_) => {
+                reply(chat_id, "✅ Akun Telegram berhasil dihubungkan!").await?;
+                return send_main_menu(chat_id).await;
+            }
+            Err(err) => {
+                tracing::warn!(telegram_user_id = from.id, error = %err, "Link token consumption failed");
+                reply(
+                    chat_id,
+                    "❌ Token linking tidak valid atau kedaluwarsa. Buat token baru di halaman Profile.",
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+    }
+
+    if resolve_user(from.id).await?.is_none() {
+        let user = provision_tenant(from, chat_id).await?;
+        tracing::info!(
+            user_id = user.id,
+            telegram_user_id = from.id,
+            "Provisioned Telegram tenant"
+        );
+    }
+
+    reply(
+        chat_id,
+        "🤖 <b>Selamat datang di CryptoRust!</b>\n\nGunakan menu di bawah untuk memantau status, mengatur risiko, dan mengelola posisi.",
+    )
+    .await?;
+    send_main_menu(chat_id).await
+}
+
+async fn provision_tenant(from: &FromPayload, chat_id: i64) -> laravel::Result<User> {
+    if let Some((user, _)) = resolve_user(from.id).await? {
+        return Ok(user);
+    }
+
+    let display_name = from
+        .username
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| from.first_name.clone().filter(|name| !name.trim().is_empty()))
+        .unwrap_or_else(|| format!("Telegram {}", from.id));
+
+    let user = User::create()
+        .name(display_name)
+        .email(None::<String>)
+        .password(None::<laravel::hash::PasswordHash>)
+        .is_active(true)
+        .await?;
+
+    UserTradingProfile::create().user_id(user.id).await?;
+
+    UserTelegramIdentity::create()
+        .user_id(user.id)
+        .telegram_user_id(from.id)
+        .telegram_chat_id(chat_id)
+        .telegram_username(from.username.clone())
+        .is_active(true)
+        .await?;
+
+    Ok(user)
+}
+
+async fn handle_callback(callback: CallbackQueryPayload) -> laravel::Result<()> {
+    let _ = tg::answer_callback_query(&callback.id, None).await;
+
+    let Some(from) = callback.from else {
+        return Ok(());
+    };
+    let Some(data) = callback.data.as_deref() else {
+        return Ok(());
+    };
+    let Some(message) = callback.message else {
+        return Ok(());
+    };
+    let chat_id = message.chat.id;
+
+    let Some((user, _)) = resolve_user(from.id).await? else {
+        reply(chat_id, "Kirim /start terlebih dahulu.").await?;
+        return Ok(());
+    };
+
+    let mut parts = data.split(':');
+    match (parts.next(), parts.next()) {
+        (Some("trade"), Some("approve")) => {
+            let Some(id) = parts.next().and_then(parse_uuid) else {
+                return Ok(());
+            };
+            approve_trade(&user, id, chat_id).await
+        }
+        (Some("trade"), Some("reject")) => {
+            let Some(id) = parts.next().and_then(parse_uuid) else {
+                return Ok(());
+            };
+            reject_trade(&user, id, chat_id).await
+        }
+        (Some("trade"), Some("close")) => {
+            let Some(id) = parts.next().and_then(parse_uuid) else {
+                return Ok(());
+            };
+            let markup = tg::inline_keyboard(vec![vec![
+                ("✅ Ya, tutup sekarang".to_owned(), format!("trade:confirm_close:{id}")),
+                ("↩️ Batal".to_owned(), "nav:positions".to_owned()),
+            ]]);
+            tg::send_message_with_markup(
+                chat_id,
+                "⚠️ Tutup posisi ini secara market? Tindakan ini tidak bisa dibatalkan.",
+                markup,
+            )
+            .await?;
+            Ok(())
+        }
+        (Some("trade"), Some("confirm_close")) => {
+            let Some(id) = parts.next().and_then(parse_uuid) else {
+                return Ok(());
+            };
+            close_trade(&user, id, chat_id).await
+        }
+        (Some("risk"), Some("set")) => {
+            let Some(pct) = parts.next().and_then(|p| Decimal::from_str(p).ok()) else {
+                return Ok(());
+            };
+            set_risk(&user, pct, chat_id).await
+        }
+        (Some("risk"), Some("menu")) => show_risk_menu(&user, chat_id).await,
+        (Some("nav"), Some("menu")) => send_main_menu(chat_id).await,
+        (Some("nav"), Some("positions")) => show_positions(&user, chat_id).await,
+        (Some("onboard"), Some("cancel")) => {
+            clear_state(user.id).await?;
+            reply(chat_id, "Onboarding dibatalkan. API key tidak disimpan.").await?;
+            send_main_menu(chat_id).await
+        }
+        _ => Ok(()),
+    }
+}
+
+async fn approve_trade(user: &User, trade_id: Uuid, chat_id: i64) -> laravel::Result<()> {
+    let registry = ConnectorRegistry::new();
+    match execution::approve_and_execute_trade(user, trade_id, &registry).await {
+        Ok(trade) => {
+            reply(chat_id, format!("✅ Trade {} dieksekusi.", short_id(trade.id))).await?;
+            notify_trade_update(trade_id).await
+        }
+        Err(err) => {
+            tracing::warn!(trade_id = %trade_id, error = %err, "Telegram approve failed");
+            reply(chat_id, format!("❌ Gagal mengeksekusi trade: {err}")).await
+        }
+    }
+}
+
+async fn reject_trade(user: &User, trade_id: Uuid, chat_id: i64) -> laravel::Result<()> {
+    match execution::reject_trade(user, trade_id).await {
+        Ok(_) => reply(chat_id, "🚫 Trade ditolak.").await,
+        Err(err) => {
+            tracing::warn!(trade_id = %trade_id, error = %err, "Telegram reject failed");
+            reply(chat_id, format!("❌ Gagal menolak trade: {err}")).await
+        }
+    }
+}
+
+async fn close_trade(user: &User, trade_id: Uuid, chat_id: i64) -> laravel::Result<()> {
+    let registry = ConnectorRegistry::new();
+    match lifecycle::emergency_close_trade(user, trade_id, &registry).await {
+        Ok(_) => {
+            reply(chat_id, "✅ Posisi ditutup.").await?;
+            notify_trade_update(trade_id).await
+        }
+        Err(err) => {
+            tracing::warn!(trade_id = %trade_id, error = %err, "Telegram close failed");
+            reply(chat_id, format!("❌ Gagal menutup posisi: {err}")).await
+        }
+    }
+}
+
+async fn set_risk(user: &User, pct: Decimal, chat_id: i64) -> laravel::Result<()> {
+    let profile = UserTradingProfile::find_or_fail(user.id).await?;
+    let input = settings::TradingSettingsInput {
+        risk_per_trade_pct: to_db_decimal(pct)?,
+        daily_loss_limit_pct: profile.daily_loss_limit_pct.clone(),
+        default_leverage: profile.default_leverage,
+        max_concurrent_trades: profile.max_concurrent_trades,
+        max_fomo_deviation_pct: profile.max_fomo_deviation_pct.clone(),
+        default_tp_allocations: parse_allocations(&profile.default_tp_allocations),
+        is_bot_paused: profile.is_bot_paused,
+    };
+
+    match settings::update_trading_profile(user, input).await {
+        Ok(_) => {
+            reply(
+                chat_id,
+                format!("✅ Risiko per trade diubah menjadi {}%.", pct.normalize()),
+            )
+            .await
+        }
+        Err(err) => {
+            tracing::warn!(user_id = user.id, error = %err, "Telegram risk update failed");
+            reply(chat_id, "❌ Gagal mengubah pengaturan risiko.").await
+        }
+    }
+}
+
+async fn toggle_pause(user: &User, chat_id: i64) -> laravel::Result<()> {
+    let profile = UserTradingProfile::find_or_fail(user.id).await?;
+    let next = !profile.is_bot_paused;
+    let risk_pct = to_rust_decimal_or_zero(&profile.risk_per_trade_pct);
+
+    let input = settings::TradingSettingsInput {
+        risk_per_trade_pct: to_db_decimal(risk_pct)?,
+        daily_loss_limit_pct: profile.daily_loss_limit_pct.clone(),
+        default_leverage: profile.default_leverage,
+        max_concurrent_trades: profile.max_concurrent_trades,
+        max_fomo_deviation_pct: profile.max_fomo_deviation_pct.clone(),
+        default_tp_allocations: parse_allocations(&profile.default_tp_allocations),
+        is_bot_paused: next,
+    };
+    let _ = settings::update_trading_profile(user, input).await;
+
+    let text = if next {
+        "⏸ Bot dijeda. Sinyal baru tidak akan dieksekusi."
+    } else {
+        "▶️ Bot aktif kembali."
+    };
+    reply(chat_id, text).await?;
+    send_main_menu(chat_id).await
+}
+
+async fn show_status(user: &User, chat_id: i64) -> laravel::Result<()> {
+    let profile = UserTradingProfile::find(user.id).await?;
+    let user_id = i64::try_from(user.id).unwrap_or(0);
+    let open_trades: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM trades
+         WHERE user_id = {user_id} AND status IN ('OPEN', 'PARTIALLY_CLOSED', 'WAITING_ENTRY', 'PENDING_APPROVAL')"
+    )
+    .scalar::<i64>()
+    .await?
+    .unwrap_or(0);
+
+    let text = match profile {
+        Some(profile) => format!(
+            "📊 <b>Status Akun</b>\n\nNama: {}\nStatus bot: {}\nRisiko/trade: {}%\nLimit harian: {}%\nLeverage: {}\nTrade aktif: {}\n\n<i>Untuk saldo real-time buka dashboard web.</i>",
+            user.name,
+            if profile.is_bot_paused {
+                "⏸ Paused"
+            } else {
+                "▶️ Aktif"
+            },
+            profile.risk_per_trade_pct,
+            profile.daily_loss_limit_pct,
+            profile.default_leverage,
+            open_trades,
+        ),
+        None => format!(
+            "📊 <b>Status Akun</b>\n\nNama: {}\nTrade aktif: {}",
+            user.name, open_trades
+        ),
+    };
+
+    reply(chat_id, text).await
+}
+
+async fn show_positions(user: &User, chat_id: i64) -> laravel::Result<()> {
+    let user_id = i64::try_from(user.id).unwrap_or(0);
+    let rows = db::query!(
+        "SELECT t.id, i.ticker, t.side, t.status, t.remaining_qty, t.current_stop_loss,
+                t.executed_entry, t.planned_entry
+         FROM trades t
+         JOIN instruments i ON i.id = t.instrument_id
+         WHERE t.user_id = {user_id}
+           AND t.status IN ('OPEN', 'PARTIALLY_CLOSED', 'WAITING_ENTRY', 'PENDING_APPROVAL')
+         ORDER BY t.created_at DESC
+         LIMIT 10"
+    )
+    .select_as::<TradeSummaryRow>()
+    .await?;
+
+    if rows.is_empty() {
+        reply(chat_id, "📭 Tidak ada posisi aktif.").await?;
+        return Ok(());
+    }
+
+    let mut lines = vec!["📈 <b>Posisi Aktif</b>".to_owned()];
+    let mut buttons = Vec::new();
+    for row in &rows {
+        let entry = row
+            .executed_entry
+            .as_ref()
+            .map(|value| to_rust_decimal_or_zero(value))
+            .unwrap_or_else(|| to_rust_decimal_or_zero(&row.planned_entry));
+        let status = human_status(&row.status);
+        lines.push(format!(
+            "• <b>{}</b> {} — {}\n   Entry {} | SL {} | Sisa {}",
+            row.ticker,
+            row.side,
+            status,
+            entry.normalize(),
+            to_rust_decimal_or_zero(&row.current_stop_loss).normalize(),
+            to_rust_decimal_or_zero(&row.remaining_qty).normalize(),
+        ));
+
+        if matches!(row.status.as_str(), "OPEN" | "PARTIALLY_CLOSED") {
+            buttons.push(vec![(
+                format!("Tutup {}", row.ticker),
+                format!("trade:close:{}", row.id),
+            )]);
+        }
+    }
+
+    let markup = tg::inline_keyboard(buttons);
+    tg::send_message_with_markup(chat_id, &lines.join("\n"), markup).await?;
+    Ok(())
+}
+
+async fn show_risk_menu(user: &User, chat_id: i64) -> laravel::Result<()> {
+    let profile = UserTradingProfile::find(user.id).await?;
+    let current = profile
+        .as_ref()
+        .map(|p| p.risk_per_trade_pct.to_string())
+        .unwrap_or_else(|| "-".to_owned());
+
+    let markup = tg::inline_keyboard(vec![
+        vec![
+            ("1%".to_owned(), "risk:set:1".to_owned()),
+            ("2%".to_owned(), "risk:set:2".to_owned()),
+            ("3%".to_owned(), "risk:set:3".to_owned()),
+            ("5%".to_owned(), "risk:set:5".to_owned()),
+        ],
+        vec![("↩️ Menu".to_owned(), "nav:menu".to_owned())],
+    ]);
+
+    tg::send_message_with_markup(
+        chat_id,
+        format!("⚙️ <b>Pengaturan Risiko</b>\n\nRisiko saat ini: {current}%\nPilih risiko per trade:"),
+        markup,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn show_help(chat_id: i64) -> laravel::Result<()> {
+    reply(
+        chat_id,
+        "❓ <b>Bantuan</b>\n\n• Status & Saldo — ringkasan akun\n• Posisi Aktif — daftar trade dan tombol tutup\n• Setup Exchange API — hubungkan API key Binance\n• Pengaturan Risiko — ubah risiko per trade\n• Pause / Resume — hentikan atau lanjutkan eksekusi\n\n<code>/start</code> untuk menu utama, <code>/unlink</code> untuk memutus akun.",
+    )
+    .await
+}
+
+async fn begin_onboarding(user: &User, chat_id: i64) -> laravel::Result<()> {
+    set_state(user.id, FLOW_API_KEY).await?;
+    let markup = tg::inline_keyboard(vec![vec![("❌ Batal".to_owned(), "onboard:cancel".to_owned())]]);
+    tg::send_message_with_markup(
+        chat_id,
+        "🔑 <b>Setup Exchange API</b>\n\nKirim <b>API Key</b> Binance sekarang. Pesan Anda akan langsung dihapus.\n\n⚠️ Gunakan API key tanpa izin withdraw. Jangan pernah membagikan secret ke siapa pun.",
+        markup,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn handle_wizard(
+    user: &User,
+    chat_id: i64,
+    message_id: i64,
+    text: &str,
+    state: WizardState,
+) -> laravel::Result<()> {
+    match state.flow.as_str() {
+        FLOW_API_KEY => {
+            let purge_ms = tg::delete_message(chat_id, message_id).await;
+            tracing::info!(user_id = user.id, purge_ms, "Telegram API key message purge");
+
+            let api_key = SecretString::new(text.trim().to_owned());
+            let empty = SecretString::new(String::new());
+            let vault = match CryptoVault::from_env() {
+                Ok(vault) => vault,
+                Err(err) => {
+                    tracing::warn!(error = %err, "Crypto vault unavailable for Telegram onboarding");
+                    clear_state(user.id).await?;
+                    reply(
+                        chat_id,
+                        "❌ Onboarding API key lewat Telegram sedang tidak tersedia. Gunakan halaman Credentials di dashboard web.",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+
+            let encrypted = match vault.encrypt_for_user(user.id, &api_key, &empty, None) {
+                Ok(encrypted) => encrypted,
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed encrypting Telegram onboarding key");
+                    clear_state(user.id).await?;
+                    reply(chat_id, "❌ Gagal memproses API key. Coba lagi dari dashboard web.").await?;
+                    return Ok(());
+                }
+            };
+
+            let stored = StoredCredentials::from(&encrypted);
+            let json = serde_json::to_string(&stored)?;
+            laravel::redis::set_ex(onboarding_key(user.id), json, ONBOARDING_KEY_TTL_SECS.seconds()).await?;
+            set_state(user.id, FLOW_API_SECRET).await?;
+
+            reply(
+                chat_id,
+                "🔒 API Key diterima dan dihapus. Sekarang kirim <b>API Secret</b>. Pesan Anda juga akan langsung dihapus.",
+            )
+            .await
+        }
+        FLOW_API_SECRET => {
+            let purge_ms = tg::delete_message(chat_id, message_id).await;
+            tracing::info!(user_id = user.id, purge_ms, "Telegram API secret message purge");
+
+            let stored_json = match laravel::redis::get(onboarding_key(user.id)).await? {
+                Some(value) => value,
+                None => {
+                    clear_state(user.id).await?;
+                    reply(
+                        chat_id,
+                        "⌛ Sesi onboarding kedaluwarsa. Mulai lagi dari menu Setup Exchange API.",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+            let stored: StoredCredentials = serde_json::from_str(&stored_json)?;
+            let encrypted = EncryptedCredentials::from(stored);
+
+            let vault = match CryptoVault::from_env() {
+                Ok(vault) => vault,
+                Err(err) => {
+                    tracing::warn!(error = %err, "Crypto vault unavailable for Telegram onboarding");
+                    clear_state(user.id).await?;
+                    reply(chat_id, "❌ Onboarding tidak tersedia. Gunakan dashboard web.").await?;
+                    return Ok(());
+                }
+            };
+
+            let decrypted = match vault.decrypt_for_user(user.id, &encrypted) {
+                Ok(credentials) => credentials,
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed decrypting Telegram onboarding key");
+                    clear_state(user.id).await?;
+                    reply(chat_id, "❌ Gagal memproses kredensial. Mulai ulang onboarding.").await?;
+                    return Ok(());
+                }
+            };
+
+            let input = credentials::CreateCredentialInput {
+                exchange_code: "BINANCE_FUTURES".to_owned(),
+                label: "Telegram (Binance)".to_owned(),
+                is_testnet: false,
+                is_default: true,
+                api_key: decrypted.api_key,
+                api_secret: SecretString::new(text.trim().to_owned()),
+                passphrase: None,
+            };
+
+            let result = credentials::create_credential(user, input).await;
+            clear_state(user.id).await?;
+            let _ = laravel::redis::del(onboarding_key(user.id)).await;
+
+            match result {
+                Ok(account) => {
+                    reply(
+                        chat_id,
+                        format!(
+                            "✅ API key terverifikasi dan akun <b>{}</b> ditambahkan.",
+                            account.label
+                        ),
+                    )
+                    .await?;
+                    send_main_menu(chat_id).await
+                }
+                Err(err) => {
+                    tracing::warn!(user_id = user.id, error = %err, "Telegram onboarding verification failed");
+                    reply(chat_id, format!("❌ Verifikasi gagal: {err}")).await
+                }
+            }
+        }
+        _ => {
+            clear_state(user.id).await?;
+            reply(chat_id, "Sesi tidak dikenal. Kirim /start.").await
+        }
+    }
+}
+
+pub async fn notify_trade_pending(trade_id: Uuid) -> laravel::Result<()> {
+    let Some(trade) = Trade::find(trade_id).await? else {
+        return Ok(());
+    };
+    let Some(identity) = identity_for_user(trade.user_id).await? else {
+        return Ok(());
+    };
+    let symbol = trade_symbol(&trade).await?;
+    let entry = to_rust_decimal_or_zero(&trade.planned_entry);
+    let sl = to_rust_decimal_or_zero(&trade.stop_loss);
+
+    let markup = tg::inline_keyboard(vec![vec![
+        ("✅ Approve".to_owned(), format!("trade:approve:{trade_id}")),
+        ("❌ Reject".to_owned(), format!("trade:reject:{trade_id}")),
+    ]]);
+
+    tg::send_message_with_markup(
+        identity.telegram_chat_id,
+        format!(
+            "🔔 <b>Sinyal Baru</b>\n\n<b>{symbol}</b> {}\nEntry: {entry}\nStop loss: {sl}\nLeverage: {}x\n\nSetujui untuk mengeksekusi.",
+            trade.side, trade.leverage
+        ),
+        markup,
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn notify_trade_update(trade_id: Uuid) -> laravel::Result<()> {
+    let Some(trade) = Trade::find(trade_id).await? else {
+        return Ok(());
+    };
+    let Some(identity) = identity_for_user(trade.user_id).await? else {
+        return Ok(());
+    };
+    let symbol = trade_symbol(&trade).await?;
+
+    tg::send_message(
+        identity.telegram_chat_id,
+        &format!(
+            "ℹ️ <b>{symbol}</b> {}\nStatus: {}\nEntry: {}\nSisa qty: {}",
+            trade.side,
+            human_status(&trade.status),
+            trade
+                .executed_entry
+                .as_ref()
+                .map(to_rust_decimal_or_zero)
+                .unwrap_or_else(|| to_rust_decimal_or_zero(&trade.planned_entry)),
+            to_rust_decimal_or_zero(&trade.remaining_qty),
+        ),
+    )
+    .await
+}
+
+async fn trade_symbol(trade: &Trade) -> laravel::Result<String> {
+    match crate::models::Instrument::find(trade.instrument_id).await? {
+        Some(instrument) => Ok(instrument.ticker),
+        None => Ok("UNKNOWN".to_owned()),
+    }
+}
+
+async fn resolve_user(telegram_user_id: i64) -> laravel::Result<Option<(User, UserTelegramIdentity)>> {
+    let Some(identity) = UserTelegramIdentity::query()
+        .filter(UserTelegramIdentity::telegram_user_id.eq(telegram_user_id))
+        .first()
+        .await?
+    else {
+        return Ok(None);
+    };
+
+    let Some(user) = User::find(identity.user_id).await? else {
+        return Ok(None);
+    };
+    if !user.is_active {
+        return Ok(None);
+    }
+
+    Ok(Some((user, identity)))
+}
+
+async fn identity_for_user(user_id: u64) -> laravel::Result<Option<UserTelegramIdentity>> {
+    UserTelegramIdentity::find(user_id).await
+}
+
+async fn reply(chat_id: i64, text: impl Into<String>) -> laravel::Result<()> {
+    tg::send_message(chat_id, &text.into()).await
+}
+
+async fn send_main_menu(chat_id: i64) -> laravel::Result<()> {
+    tg::send_message_with_markup(
+        chat_id,
+        "🏠 <b>Menu Utama</b>\nPilih salah satu:",
+        tg::reply_keyboard(vec![
+            vec![MENU_STATUS, MENU_POSITIONS],
+            vec![MENU_SETUP, MENU_RISK],
+            vec![MENU_PAUSE, MENU_HELP],
+        ]),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn get_state(user_id: u64) -> laravel::Result<Option<WizardState>> {
+    let Some(raw) = laravel::redis::get(state_key(user_id)).await? else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_str(&raw).ok())
+}
+
+async fn set_state(user_id: u64, flow: &str) -> laravel::Result<()> {
+    let state = WizardState { flow: flow.to_owned() };
+    laravel::redis::set_ex(
+        state_key(user_id),
+        serde_json::to_string(&state)?,
+        STATE_TTL_SECS.seconds(),
+    )
+    .await
+}
+
+async fn clear_state(user_id: u64) -> laravel::Result<()> {
+    let _ = laravel::redis::del(state_key(user_id)).await;
+    Ok(())
+}
+
+fn state_key(user_id: u64) -> String {
+    format!("tg:state:{user_id}")
+}
+
+fn onboarding_key(user_id: u64) -> String {
+    format!("onboarding:key:{user_id}")
+}
+
+fn is_command(command: &str, name: &str) -> bool {
+    command
+        .strip_prefix(name)
+        .is_some_and(|rest| rest.is_empty() || (rest.starts_with('@') && rest.len() > 1))
+}
+
+fn parse_uuid(raw: &str) -> Option<Uuid> {
+    Uuid::parse_str(raw.trim()).ok()
+}
+
+fn short_id(id: Uuid) -> String {
+    id.to_string().chars().take(8).collect()
+}
+
+fn human_status(status: &str) -> &str {
+    match status {
+        "PENDING_APPROVAL" => "menunggu approval",
+        "WAITING_ENTRY" => "menunggu entry",
+        "OPEN" => "terbuka",
+        "PARTIALLY_CLOSED" => "sebagian ditutup",
+        "CLOSED" => "selesai",
+        "SL_HIT" => "stop loss",
+        "EXPIRED" => "kedaluwarsa",
+        "FAILED" => "gagal",
+        "REJECTED" => "ditolak",
+        other => other,
+    }
+}
+
+fn to_db_decimal(value: Decimal) -> laravel::Result<LaravelDecimal> {
+    execution::to_laravel_decimal(value).map_err(|err| laravel::Error::msg(err.to_string()))
+}
+
+fn to_rust_decimal_or_zero(value: &LaravelDecimal) -> Decimal {
+    Decimal::from_str(&value.to_string()).unwrap_or(Decimal::ZERO)
+}
+
+fn parse_allocations(raw: &Value) -> Vec<LaravelDecimal> {
+    raw.as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| match item {
+                    Value::String(value) => value.parse::<LaravelDecimal>().ok(),
+                    Value::Number(value) => value.to_string().parse::<LaravelDecimal>().ok(),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_matching_accepts_bot_suffix() {
+        assert!(is_command("/start@CryptoRustBot", "/start"));
+        assert!(is_command("/start", "/start"));
+        assert!(!is_command("/startle", "/start"));
+    }
+
+    #[test]
+    fn stored_credentials_round_trip() {
+        let encrypted = EncryptedCredentials {
+            api_key_masked: "abcd...wxyz".to_owned(),
+            encrypted_api_key: "a".to_owned(),
+            encrypted_api_secret: "b".to_owned(),
+            encrypted_passphrase: None,
+            api_key_iv: "c".to_owned(),
+            api_secret_iv: "d".to_owned(),
+            passphrase_iv: None,
+            api_key_auth_tag: "e".to_owned(),
+            api_secret_auth_tag: "f".to_owned(),
+            passphrase_auth_tag: None,
+            key_salt: "g".to_owned(),
+            encryption_version: 2,
+        };
+
+        let stored = StoredCredentials::from(&encrypted);
+        let json = serde_json::to_string(&stored).expect("serialize");
+        let decoded: StoredCredentials = serde_json::from_str(&json).expect("deserialize");
+        let restored = EncryptedCredentials::from(decoded);
+        assert_eq!(restored, encrypted);
+    }
+}

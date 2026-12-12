@@ -1,0 +1,455 @@
+use app::config::services::Telegram as TelegramConfig;
+use app::models::{TradeEvent, User, UserTelegramIdentity, UserTelegramIdentityPolicy, UserTradingProfile};
+use app::services::telegram as telegram_service;
+use app::testing::TEST_TELEGRAM_WEBHOOK_SECRET;
+use laravel::auth::Access;
+use laravel::redis;
+use laravel::testing::prelude::*;
+use rand::RngCore;
+use rand::rngs::OsRng;
+
+fn unique_update_id() -> i64 {
+    let mut bytes = [0u8; 8];
+    OsRng.fill_bytes(&mut bytes);
+    let raw = i64::from_le_bytes(bytes) & i64::MAX;
+    raw.max(1)
+}
+
+fn unique_tg_id() -> i64 {
+    let mut bytes = [0u8; 4];
+    OsRng.fill_bytes(&mut bytes);
+    i64::from(u32::from_le_bytes(bytes) | 0x0100_0000)
+}
+
+fn telegram_message_payload(
+    update_id: i64,
+    tg_user_id: i64,
+    chat_id: i64,
+    username: Option<&str>,
+    first_name: Option<&str>,
+    text: &str,
+) -> serde_json::Value {
+    json!({
+        "update_id": update_id,
+        "message": {
+            "message_id": 1,
+            "from": {
+                "id": tg_user_id,
+                "is_bot": false,
+                "first_name": first_name,
+                "username": username,
+            },
+            "chat": {
+                "id": chat_id,
+                "type": "private",
+            },
+            "date": 1_764_880_000,
+            "text": text,
+        }
+    })
+}
+
+fn telegram_callback_payload(
+    update_id: i64,
+    callback_id: &str,
+    tg_user_id: i64,
+    chat_id: i64,
+    data: &str,
+) -> serde_json::Value {
+    json!({
+        "update_id": update_id,
+        "callback_query": {
+            "id": callback_id,
+            "from": { "id": tg_user_id, "is_bot": false, "username": "callback_user" },
+            "message": { "message_id": 77, "chat": { "id": chat_id, "type": "private" } },
+            "data": data,
+        }
+    })
+}
+
+fn empty_webhook_secret_app() -> Application {
+    app::testing::configure()
+        .with_env("TELEGRAM_WEBHOOK_SECRET", "")
+        .create()
+}
+
+#[laravel::test]
+async fn telegram_linking_routes_require_authentication(app: Application) -> laravel::Result<()> {
+    app.post("/api/v1/users/telegram/link-token").await.assert_status(401);
+    app.delete("/api/v1/users/telegram").await.assert_status(401);
+
+    app.post("/profile/telegram/link-token")
+        .await
+        .assert_redirect_to("/login");
+    app.delete("/profile/telegram").await.assert_redirect_to("/login");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn webhook_rejects_missing_or_invalid_secret_with_401(app: Application) -> laravel::Result<()> {
+    let tg_id = unique_tg_id();
+    let payload = telegram_message_payload(
+        unique_update_id(),
+        tg_id,
+        tg_id,
+        Some("unauthorized_user"),
+        Some("Eve"),
+        "/start",
+    );
+
+    app.post("/api/v1/webhooks/telegram")
+        .header("x-trace-id", "trace-tg-missing-secret")
+        .json(payload.clone())
+        .await
+        .assert_status(401)
+        .assert_header("x-trace-id", "trace-tg-missing-secret")
+        .assert_json_path("success", false)
+        .assert_json_path("error.code", "UNAUTHORIZED");
+
+    app.post("/api/v1/webhooks/telegram")
+        .header("x-telegram-bot-api-secret-token", "wrong-secret-value")
+        .header("x-trace-id", "trace-tg-wrong-secret")
+        .json(payload)
+        .await
+        .assert_status(401)
+        .assert_header("x-trace-id", "trace-tg-wrong-secret")
+        .assert_json_path("success", false)
+        .assert_json_path("error.code", "UNAUTHORIZED");
+
+    assert_eq!(User::query().count().await?, 0);
+    assert_eq!(UserTelegramIdentity::query().count().await?, 0);
+
+    Ok(())
+}
+
+#[laravel::test(app = empty_webhook_secret_app)]
+async fn webhook_fails_closed_when_secret_is_unconfigured(app: Application) -> laravel::Result<()> {
+    let tg_id = unique_tg_id();
+    let payload = telegram_message_payload(unique_update_id(), tg_id, tg_id, Some("eve"), Some("Eve"), "/start");
+
+    app.post("/api/v1/webhooks/telegram")
+        .header("x-telegram-bot-api-secret-token", "")
+        .json(payload)
+        .await
+        .assert_status(401)
+        .assert_json_path("success", false)
+        .assert_json_path("error.code", "UNAUTHORIZED");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn webhook_acks_fast_queues_update_and_ignores_replays(app: Application) -> laravel::Result<()> {
+    let update_id = unique_update_id();
+    let tg_user_id = unique_tg_id();
+    let chat_id = tg_user_id + 1000;
+
+    app.post("/api/v1/webhooks/telegram")
+        .header("x-telegram-bot-api-secret-token", TEST_TELEGRAM_WEBHOOK_SECRET)
+        .header("x-trace-id", "trace-tg-queued")
+        .json(telegram_message_payload(
+            update_id,
+            tg_user_id,
+            chat_id,
+            Some("zero_slash"),
+            Some("Zero"),
+            "/start",
+        ))
+        .await
+        .assert_status(200)
+        .assert_header("x-trace-id", "trace-tg-queued")
+        .assert_json_path("success", true)
+        .assert_json_path("data.status", "QUEUED");
+
+    // The zero-slash /start auto-provisions a tenant (sync queue runs the job inline in tests).
+    let identity = UserTelegramIdentity::query()
+        .filter(UserTelegramIdentity::telegram_user_id.eq(tg_user_id))
+        .first()
+        .await?
+        .expect("identity provisioned");
+    assert_eq!(identity.telegram_chat_id, chat_id);
+    assert_eq!(
+        UserTradingProfile::query()
+            .filter(UserTradingProfile::user_id.eq(identity.user_id))
+            .count()
+            .await?,
+        1
+    );
+
+    // Replaying the same update_id is acknowledged but not processed.
+    app.post("/api/v1/webhooks/telegram")
+        .header("x-telegram-bot-api-secret-token", TEST_TELEGRAM_WEBHOOK_SECRET)
+        .header("x-trace-id", "trace-tg-replay")
+        .json(telegram_message_payload(
+            update_id,
+            tg_user_id,
+            chat_id,
+            Some("zero_slash"),
+            Some("Zero"),
+            "/start",
+        ))
+        .await
+        .assert_status(200)
+        .assert_json_path("data.status", "DUPLICATE_IGNORED");
+
+    assert_eq!(
+        UserTelegramIdentity::query()
+            .filter(UserTelegramIdentity::telegram_user_id.eq(tg_user_id))
+            .count()
+            .await?,
+        1
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn api_link_token_links_web_user_once(app: Application) -> laravel::Result<()> {
+    let user = User::factory()
+        .create()
+        .name("Alice Web")
+        .email("alice.web@example.com")
+        .password("SecretPass123!")
+        .await?;
+    UserTradingProfile::factory()
+        .for_(UserTradingProfile::user, &user)
+        .create()
+        .await?;
+
+    let token_res = app
+        .post("/api/v1/users/telegram/link-token")
+        .acting_as(&user)
+        .header("x-trace-id", "trace-link-token-1")
+        .await;
+
+    token_res
+        .assert_status(200)
+        .assert_header("x-trace-id", "trace-link-token-1")
+        .assert_json_path("success", true)
+        .assert_json_path("data.expires_in_secs", 600);
+
+    let token = token_res.json()["data"]["token"]
+        .as_str()
+        .expect("token should be string")
+        .to_owned();
+    assert_eq!(token.len(), 32);
+    assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    let stored_user_id = redis::get(format!("tg:link:{token}")).await?;
+    assert_eq!(stored_user_id.as_deref(), Some(user.id.to_string().as_str()));
+
+    let tg_user_id = unique_tg_id();
+    let chat_id = tg_user_id + 50;
+
+    app.post("/api/v1/webhooks/telegram")
+        .header("x-telegram-bot-api-secret-token", TEST_TELEGRAM_WEBHOOK_SECRET)
+        .json(telegram_message_payload(
+            unique_update_id(),
+            tg_user_id,
+            chat_id,
+            Some("alice_trader"),
+            Some("Alice"),
+            &format!("/start {token}"),
+        ))
+        .await
+        .assert_status(200)
+        .assert_json_path("data.status", "QUEUED");
+
+    assert!(redis::get(format!("tg:link:{token}")).await?.is_none());
+
+    let identity = UserTelegramIdentity::find_or_fail(user.id).await?;
+    assert_eq!(identity.telegram_user_id, tg_user_id);
+    assert_eq!(identity.telegram_chat_id, chat_id);
+    assert_eq!(identity.telegram_username.as_deref(), Some("alice_trader"));
+
+    app.get("/api/v1/users/me")
+        .acting_as(&user)
+        .await
+        .assert_status(200)
+        .assert_json_path("data.telegram_identity.user_id", user.id)
+        .assert_json_path("data.telegram_identity.telegram_user_id", tg_user_id)
+        .assert_json_path("data.telegram_identity.is_active", true);
+
+    let linked_events = TradeEvent::query()
+        .filter(TradeEvent::user_id.eq(user.id) & TradeEvent::event_type.eq("TELEGRAM_LINKED"))
+        .get()
+        .await?;
+    assert_eq!(linked_events.len(), 1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn start_with_extra_arguments_fails_token_consumption_without_linking(app: Application) -> laravel::Result<()> {
+    let tg_id = unique_tg_id();
+
+    app.post("/api/v1/webhooks/telegram")
+        .header("x-telegram-bot-api-secret-token", TEST_TELEGRAM_WEBHOOK_SECRET)
+        .json(telegram_message_payload(
+            unique_update_id(),
+            tg_id,
+            tg_id,
+            Some("extra_args_user"),
+            Some("Extra"),
+            "/start some_token unexpected_extra",
+        ))
+        .await
+        .assert_status(200);
+
+    assert_eq!(User::query().count().await?, 0);
+    assert_eq!(UserTelegramIdentity::query().count().await?, 0);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn linking_rejects_telegram_account_already_bound_to_another_user(app: Application) -> laravel::Result<()> {
+    let owner = User::factory().create().await?;
+    let other_user = User::factory().create().await?;
+    let tg_user_id = unique_tg_id();
+
+    UserTelegramIdentity::factory()
+        .for_(UserTelegramIdentity::user, &owner)
+        .state(move |identity, _| identity.telegram_user_id(tg_user_id).telegram_chat_id(tg_user_id))
+        .create()
+        .await?;
+
+    let token_res = app
+        .post("/api/v1/users/telegram/link-token")
+        .acting_as(&other_user)
+        .await;
+    token_res.assert_status(200);
+    let token = token_res.json()["data"]["token"].as_str().expect("token").to_owned();
+
+    app.post("/api/v1/webhooks/telegram")
+        .header("x-telegram-bot-api-secret-token", TEST_TELEGRAM_WEBHOOK_SECRET)
+        .json(telegram_message_payload(
+            unique_update_id(),
+            tg_user_id,
+            tg_user_id,
+            Some("stolen_tg"),
+            Some("Owner"),
+            &format!("/start {token}"),
+        ))
+        .await
+        .assert_status(200);
+
+    assert_eq!(
+        UserTelegramIdentity::find_or_fail(owner.id).await?.telegram_user_id,
+        tg_user_id
+    );
+    assert!(UserTelegramIdentity::find(other_user.id).await?.is_none());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn webhook_telegram_unlink_deletes_identity_records_audit(app: Application) -> laravel::Result<()> {
+    let owner = User::factory().create().await?;
+    let tg_user_id = unique_tg_id();
+    let chat_id = tg_user_id + 10;
+
+    UserTelegramIdentity::factory()
+        .for_(UserTelegramIdentity::user, &owner)
+        .state(move |identity, _| {
+            identity
+                .telegram_user_id(tg_user_id)
+                .telegram_chat_id(chat_id)
+                .telegram_username(Some("linked_trader".to_owned()))
+        })
+        .create()
+        .await?;
+
+    app.post("/api/v1/webhooks/telegram")
+        .header("x-telegram-bot-api-secret-token", TEST_TELEGRAM_WEBHOOK_SECRET)
+        .header("x-trace-id", "trace-tg-unlink-1")
+        .json(telegram_message_payload(
+            unique_update_id(),
+            tg_user_id,
+            chat_id,
+            Some("linked_trader"),
+            Some("Linked"),
+            "/unlink",
+        ))
+        .await
+        .assert_status(200)
+        .assert_header("x-trace-id", "trace-tg-unlink-1")
+        .assert_json_path("data.status", "QUEUED");
+
+    assert!(UserTelegramIdentity::find(owner.id).await?.is_none());
+
+    let unlinked_events = TradeEvent::query()
+        .filter(TradeEvent::user_id.eq(owner.id) & TradeEvent::event_type.eq("TELEGRAM_UNLINKED"))
+        .get()
+        .await?;
+    assert_eq!(unlinked_events.len(), 1);
+    assert_eq!(unlinked_events[0].payload["telegram_user_id"], tg_user_id);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn callback_queries_are_acknowledged_without_errors(app: Application) -> laravel::Result<()> {
+    let tg_user_id = unique_tg_id();
+    let chat_id = tg_user_id + 5;
+
+    // Unknown user callback should be ignored gracefully.
+    app.post("/api/v1/webhooks/telegram")
+        .header("x-telegram-bot-api-secret-token", TEST_TELEGRAM_WEBHOOK_SECRET)
+        .json(telegram_callback_payload(
+            unique_update_id(),
+            "cb-unknown",
+            tg_user_id,
+            chat_id,
+            "nav:menu",
+        ))
+        .await
+        .assert_status(200)
+        .assert_json_path("data.status", "QUEUED");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn telegram_identity_policy_enforces_tenant_isolation_with_404(app: Application) -> laravel::Result<()> {
+    let _ = &app;
+    let owner = User::factory().create().await?;
+    let intruder = User::factory().create().await?;
+    let identity = UserTelegramIdentity::factory()
+        .for_(UserTelegramIdentity::user, &owner)
+        .create()
+        .await?;
+
+    assert_eq!(UserTelegramIdentityPolicy::view(&owner, &identity), Access::allow());
+    assert_eq!(UserTelegramIdentityPolicy::update(&owner, &identity), Access::allow());
+    assert_eq!(UserTelegramIdentityPolicy::delete(&owner, &identity), Access::allow());
+
+    assert_eq!(
+        UserTelegramIdentityPolicy::view(&intruder, &identity),
+        Access::deny_as_not_found()
+    );
+    assert_eq!(
+        UserTelegramIdentityPolicy::update(&intruder, &identity),
+        Access::deny_as_not_found()
+    );
+    assert_eq!(
+        UserTelegramIdentityPolicy::delete(&intruder, &identity),
+        Access::deny_as_not_found()
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn testing_mode_disables_bot_token_and_send_message_is_noop(app: Application) -> laravel::Result<()> {
+    let token = app.config().section::<TelegramConfig>().bot_token.clone();
+    assert!(
+        token.as_deref().unwrap_or("").is_empty(),
+        "TELEGRAM_BOT_TOKEN must remain empty in tests"
+    );
+
+    telegram_service::send_message(123_456_789, "test no-op message").await?;
+
+    Ok(())
+}

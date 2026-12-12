@@ -1,0 +1,42 @@
+use laravel::foundation::ApplicationBuilder;
+use laravel::{Application, inertia, model};
+
+use crate::http::middleware::{HandleInertiaRequests, TraceIdMiddleware};
+use crate::models::User;
+use crate::routes;
+
+pub fn configure() -> ApplicationBuilder {
+    Application::configure()
+        .with_migrations(laravel::db::migrations!("database/migrations"))
+        .with_schema(laravel::db::schema!("database/schema"))
+        .with_auth(|auth, _| {
+            auth.session::<model::Users<User>>();
+        })
+        .with_routing(|routing, _| {
+            routing
+                .web(routes::web::routes)
+                .api(routes::api::routes)
+                .channels(routes::channels::routes)
+                .health("/up");
+        })
+        .with_middleware(|middleware, _| {
+            middleware.trust_proxies([
+                "127.0.0.0/8",
+                "::1/128",
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+            ]);
+            middleware.append(TraceIdMiddleware);
+            middleware.web(|web| {
+                web.append(inertia::middleware(HandleInertiaRequests));
+            });
+        })
+        .with_errors(|errors, _| {
+            errors.dont_flash(["api_key", "api_secret", "passphrase"]);
+        })
+}
+
+pub fn create() -> Application {
+    configure().create()
+}

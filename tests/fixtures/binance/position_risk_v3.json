@@ -1,0 +1,24 @@
+[
+  {
+    "symbol": "BTCUSDT",
+    "positionSide": "BOTH",
+    "positionAmt": "0.050",
+    "entryPrice": "61585.0",
+    "breakEvenPrice": "61615.7925",
+    "markPrice": "64100.0",
+    "unRealizedProfit": "125.75000000",
+    "liquidationPrice": "0.0",
+    "isolatedMargin": "0.00000000",
+    "notional": "3205.00000000",
+    "marginAsset": "USDT",
+    "isolatedWallet": "0.00000000",
+    "initialMargin": "320.50000000",
+    "maintMargin": "25.64000000",
+    "positionInitialMargin": "320.50000000",
+    "openOrderInitialMargin": "0.00000000",
+    "adl": 2,
+    "bidNotional": "0",
+    "askNotional": "0",
+    "updateTime": 1767300000000
+  }
+]
