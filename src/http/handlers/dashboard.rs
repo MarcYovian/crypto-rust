@@ -66,14 +66,12 @@ async fn read_worker_health() -> WorkerHealthDto {
         }
     };
 
-    let autopilot_raw = values
-        .first()
-        .and_then(|v| v.as_deref())
-        .or_else(|| values.get(1).and_then(|v| v.as_deref()));
+    let primary_autopilot = values.first().and_then(|v| v.as_deref());
+    let secondary_autopilot = values.get(1).and_then(|v| v.as_deref());
     let market_raw = values.get(2).and_then(|v| v.as_deref());
 
     WorkerHealthDto {
-        autopilot: evaluate_heartbeat(autopilot_raw, now_secs),
+        autopilot: evaluate_autopilot_heartbeat(primary_autopilot, secondary_autopilot, now_secs),
         market_ingest: evaluate_heartbeat(market_raw, now_secs),
     }
 }
@@ -89,20 +87,39 @@ async fn fetch_heartbeat_keys() -> laravel::Result<Vec<Option<String>>> {
     Ok(values)
 }
 
+fn evaluate_autopilot_heartbeat(primary: Option<&str>, secondary: Option<&str>, now_secs: i64) -> HeartbeatStatusDto {
+    match (
+        primary.and_then(parse_heartbeat_timestamp),
+        secondary.and_then(parse_heartbeat_timestamp),
+    ) {
+        (Some(a), Some(b)) => evaluate_timestamp(a.max(b), now_secs),
+        (Some(ts), None) | (None, Some(ts)) => evaluate_timestamp(ts, now_secs),
+        (None, None) => offline_heartbeat(),
+    }
+}
+
 fn evaluate_heartbeat(raw: Option<&str>, now_secs: i64) -> HeartbeatStatusDto {
     let Some(last_seen_at) = raw.and_then(parse_heartbeat_timestamp) else {
-        return HeartbeatStatusDto {
-            online: false,
-            last_seen_at: None,
-            age_seconds: None,
-        };
+        return offline_heartbeat();
     };
 
+    evaluate_timestamp(last_seen_at, now_secs)
+}
+
+fn evaluate_timestamp(last_seen_at: i64, now_secs: i64) -> HeartbeatStatusDto {
     let age_seconds = (now_secs - last_seen_at).max(0);
     HeartbeatStatusDto {
         online: age_seconds <= HEARTBEAT_ONLINE_WINDOW_SECS,
         last_seen_at: Some(last_seen_at),
         age_seconds: Some(age_seconds),
+    }
+}
+
+const fn offline_heartbeat() -> HeartbeatStatusDto {
+    HeartbeatStatusDto {
+        online: false,
+        last_seen_at: None,
+        age_seconds: None,
     }
 }
 
@@ -141,4 +158,43 @@ fn parse_scalar_timestamp(raw: &str) -> Option<i64> {
 
 fn normalize_epoch_seconds(value: i64) -> i64 {
     if value > 1_000_000_000_000 { value / 1000 } else { value }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{evaluate_autopilot_heartbeat, evaluate_heartbeat};
+
+    #[test]
+    fn heartbeat_downgrades_when_stale_beyond_sixty_seconds() {
+        let now = 1_767_571_260;
+
+        let fresh = evaluate_heartbeat(Some("1767571200"), now);
+        assert!(fresh.online);
+        assert_eq!(fresh.age_seconds, Some(60));
+
+        let stale = evaluate_heartbeat(Some("1767571199"), now);
+        assert!(!stale.online);
+        assert_eq!(stale.last_seen_at, Some(1_767_571_199));
+        assert_eq!(stale.age_seconds, Some(61));
+
+        let missing = evaluate_heartbeat(None, now);
+        assert!(!missing.online);
+        assert_eq!(missing.last_seen_at, None);
+        assert_eq!(missing.age_seconds, None);
+    }
+
+    #[test]
+    fn autopilot_heartbeat_prefers_freshest_key_and_downgrades_stale_json() {
+        let now = 1_767_571_260;
+        let stale_json = r#"{"worker":"autopilot","timestamp":1767571190}"#;
+        let fresh_json = r#"{"worker":"autopilot","timestamp":1767571250}"#;
+
+        let recovered = evaluate_autopilot_heartbeat(Some(stale_json), Some(fresh_json), now);
+        assert!(recovered.online);
+        assert_eq!(recovered.age_seconds, Some(10));
+
+        let both_stale = evaluate_autopilot_heartbeat(Some(stale_json), Some(stale_json), now);
+        assert!(!both_stale.online);
+        assert_eq!(both_stale.age_seconds, Some(70));
+    }
 }

@@ -36,6 +36,7 @@ const WS_PROACTIVE_RECONNECT_SECS: u64 = 82_800;
 const BINANCE_TICKER_STREAM_URL: &str = "wss://fstream.binance.com/market/stream?streams=!ticker@arr/!markPrice@arr@1s";
 const ACTIVE_SYMBOL_REFRESH_SECS: u64 = 30;
 pub const STREAM_SUBSCRIBE_CHANNEL: &str = "market:stream:subscribe";
+pub const MARK_PRICE_HEARTBEAT_KEY: &str = "stream:mark_price:last";
 const MAX_SUBSCRIBE_BATCH_SIZE: usize = 50;
 const SUBSCRIBE_FRAME_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -561,6 +562,16 @@ async fn overlay_live_redis_bar(inst: &ActiveInstrument, aggregators: &mut HashM
     }
 }
 
+pub async fn write_mark_price_heartbeat() -> laravel::Result<()> {
+    let now_secs = laravel::now().timestamp().as_second().to_string();
+    redis::set_ex(MARK_PRICE_HEARTBEAT_KEY, now_secs, 2.minutes()).await
+}
+
+pub async fn clear_mark_price_heartbeat() -> laravel::Result<()> {
+    let _ = redis::del(MARK_PRICE_HEARTBEAT_KEY).await;
+    Ok(())
+}
+
 async fn run_ticker_stream_loop(mut active_symbols: HashSet<String>, shutdown: Shutdown) -> laravel::Result<()> {
     let mut mark_prices: HashMap<String, MarkPriceInfo> = HashMap::new();
     let mut alert_evaluator = PriceAlertEvaluator::new().await?;
@@ -569,6 +580,7 @@ async fn run_ticker_stream_loop(mut active_symbols: HashSet<String>, shutdown: S
     let (subscribe_tx, mut subscribe_rx) = mpsc::unbounded_channel::<i32>();
     spawn_stream_subscribe_listener(subscribe_tx, shutdown.clone());
     let mut backoff_secs = 1_u64;
+    let mut last_heartbeat_at: Option<i64> = None;
     let mut refresh_interval = tokio::time::interval(Duration::from_secs(ACTIVE_SYMBOL_REFRESH_SECS));
     refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut alert_refresh_interval = tokio::time::interval(Duration::from_secs(60));
@@ -592,6 +604,7 @@ async fn run_ticker_stream_loop(mut active_symbols: HashSet<String>, shutdown: S
                     task::select! {
                         _ = shutdown.wait() => {
                             let _ = write.send(Message::Close(None)).await;
+                            let _ = clear_mark_price_heartbeat().await;
                             return Ok(());
                         }
                         _ = tokio::time::sleep_until(reconnect_deadline) => {
@@ -652,19 +665,30 @@ async fn run_ticker_stream_loop(mut active_symbols: HashSet<String>, shutdown: S
                                     }
                                 }
                                 Some(Ok(Message::Text(text))) => {
-                                    match handle_ticker_ws_text_frame_with_snapshots(
+                                    match handle_ticker_ws_text_frame_inner(
                                         &text,
                                         &active_symbols,
                                         &mut mark_prices,
                                     )
                                     .await
                                     {
-                                        Ok(snapshots) if !snapshots.is_empty() => {
-                                            if let Err(err) = alert_evaluator.evaluate_snapshots(&snapshots).await {
+                                        Ok((snapshots, saw_stream_activity)) => {
+                                            if saw_stream_activity {
+                                                let now_secs = laravel::now().timestamp().as_second();
+                                                if last_heartbeat_at.is_none_or(|prev| now_secs > prev) {
+                                                    if let Err(err) = write_mark_price_heartbeat().await {
+                                                        tracing::warn!(error = %err, "Failed writing mark-price stream heartbeat");
+                                                    } else {
+                                                        last_heartbeat_at = Some(now_secs);
+                                                    }
+                                                }
+                                            }
+                                            if !snapshots.is_empty()
+                                                && let Err(err) = alert_evaluator.evaluate_snapshots(&snapshots).await
+                                            {
                                                 tracing::warn!(error = %err, "Failed evaluating price alerts");
                                             }
                                         }
-                                        Ok(_) => {}
                                         Err(err) => {
                                             tracing::warn!(error = %err, "Failed handling WS ticker frame");
                                         }
@@ -707,6 +731,7 @@ async fn run_ticker_stream_loop(mut active_symbols: HashSet<String>, shutdown: S
         }
     }
 
+    let _ = clear_mark_price_heartbeat().await;
     Ok(())
 }
 
@@ -725,19 +750,29 @@ pub async fn handle_ticker_ws_text_frame_with_snapshots(
     active_symbols: &HashSet<String>,
     mark_prices: &mut HashMap<String, MarkPriceInfo>,
 ) -> laravel::Result<Vec<TickerSnapshot>> {
+    let (snapshots, _) = handle_ticker_ws_text_frame_inner(text, active_symbols, mark_prices).await?;
+    Ok(snapshots)
+}
+
+async fn handle_ticker_ws_text_frame_inner(
+    text: &str,
+    active_symbols: &HashSet<String>,
+    mark_prices: &mut HashMap<String, MarkPriceInfo>,
+) -> laravel::Result<(Vec<TickerSnapshot>, bool)> {
     let Ok(msg) = serde_json::from_str::<WsTickerCombinedMessage>(text) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     };
     let Some(items) = msg.data else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     };
     if items.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
 
     let is_mark_price_stream = msg.stream.contains("markPrice");
     let is_ticker_stream = msg.stream.contains("ticker");
     let mut snapshots = Vec::new();
+    let mut saw_mark_price_update = false;
     let fallback_now = laravel::now().timestamp().as_second();
 
     for raw_item in items {
@@ -761,6 +796,7 @@ pub async fn handle_ticker_ws_text_frame_with_snapshots(
                 continue;
             };
             let next_funding_time = item.next_funding_time.filter(|&t| t > 0);
+            saw_mark_price_update = true;
             mark_prices.insert(
                 symbol,
                 MarkPriceInfo {
@@ -824,8 +860,9 @@ pub async fn handle_ticker_ws_text_frame_with_snapshots(
         }
     }
 
+    let saw_activity = saw_mark_price_update || !snapshots.is_empty();
     if snapshots.is_empty() {
-        return Ok(snapshots);
+        return Ok((snapshots, saw_activity));
     }
 
     let mut published = Vec::with_capacity(snapshots.len());
@@ -844,7 +881,7 @@ pub async fn handle_ticker_ws_text_frame_with_snapshots(
         })
         .await?;
 
-    Ok(snapshots)
+    Ok((snapshots, saw_activity))
 }
 
 struct ShardAdmitCtx<'a> {

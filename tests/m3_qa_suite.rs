@@ -10,11 +10,12 @@ use app::exchange::types::{
     OrderType, PositionSide, SymbolRules, UnifiedOrder, WorkingType,
 };
 use app::models::{
-    ExchangeAccount, Instrument, Order, OrderFill, Signal, SignalTarget, Trade, TradeEvent, TradeTarget, User,
-    UserTradingProfile,
+    ExchangeAccount, Instrument, Order, OrderFill, Signal, SignalPolicy, SignalTarget, Trade, TradeEvent, TradeTarget,
+    User, UserTradingProfile,
 };
 use app::services::redis_risk;
 use app::testing::TEST_INTERNAL_API_TOKEN;
+use laravel::auth::Access;
 use laravel::model::update;
 use laravel::numeric::Decimal as DbDecimal;
 use laravel::str::Uuid;
@@ -859,6 +860,204 @@ async fn emergency_close_endpoint_cancels_orders_and_closes_trade(app: Applicati
         .first()
         .await?;
     assert!(close_event.is_some(), "EMERGENCY_CLOSE event must be recorded");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn signals_and_trades_api_routes_require_authentication(app: Application) -> laravel::Result<()> {
+    let random_id = Uuid::new_v4();
+
+    app.get("/api/v1/signals").await.assert_status(401);
+    app.get(format!("/api/v1/signals/{random_id}")).await.assert_status(401);
+    app.post("/api/v1/signals/parse")
+        .json(json!({
+            "raw_message": "BTCUSDT LONG\nEntry: 65000\nSL: 63000\nTP1: 67000",
+        }))
+        .await
+        .assert_status(401);
+
+    app.get("/api/v1/trades").await.assert_status(401);
+    app.get(format!("/api/v1/trades/{random_id}")).await.assert_status(401);
+    app.post(format!("/api/v1/trades/{random_id}/approve"))
+        .await
+        .assert_status(401);
+    app.post(format!("/api/v1/trades/{random_id}/reject"))
+        .await
+        .assert_status(401);
+    app.post(format!("/api/v1/trades/{random_id}/emergency-close"))
+        .await
+        .assert_status(401);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn signals_and_trades_enforce_cross_user_404_and_signal_detail_checks(app: Application) -> laravel::Result<()> {
+    let owner = User::factory().create().await?;
+    let intruder = User::factory().create().await?;
+
+    UserTradingProfile::factory()
+        .for_(UserTradingProfile::user, &owner)
+        .create()
+        .await?;
+    UserTradingProfile::factory()
+        .for_(UserTradingProfile::user, &intruder)
+        .create()
+        .await?;
+
+    let owner_account = ExchangeAccount::factory()
+        .for_(ExchangeAccount::user, &owner)
+        .default_account()
+        .create()
+        .await?;
+    redis_risk::clear_circuit_breaker_data(owner_account.id).await?;
+
+    let signal_text =
+        "Pair: PEPE/USDT\nSide: LONG\nEntry: 0.0100\nSL: 0.0097\nTP1: 0.0103\nTP2: 0.0106\nTP3: 0.0110\nLeverage: 15x";
+
+    let parse_res = app
+        .post("/api/v1/signals/parse")
+        .acting_as(&owner)
+        .json(json!({
+            "raw_message": signal_text,
+            "exchange_account_id": owner_account.id,
+        }))
+        .await;
+    parse_res.assert_status(201);
+
+    let parse_json = parse_res.json();
+    let signal_id = Uuid::parse_str(parse_json["data"]["id"].as_str().expect("signal id")).expect("valid signal uuid");
+    let trade_id =
+        Uuid::parse_str(parse_json["data"]["trade_id"].as_str().expect("trade id")).expect("valid trade uuid");
+
+    let signal = Signal::find_or_fail(signal_id).await?;
+    assert_eq!(SignalPolicy::view(&owner, &signal), Access::allow());
+    assert_eq!(SignalPolicy::view(&intruder, &signal), Access::deny_as_not_found());
+
+    // GET /api/v1/signals/{id}: 200 owner, 404 invalid UUID, 404 cross-user
+    app.get(format!("/api/v1/signals/{signal_id}"))
+        .acting_as(&owner)
+        .await
+        .assert_status(200)
+        .assert_json_path("success", true)
+        .assert_json_path("data.id", signal_id.to_string())
+        .assert_json_path("data.trade_id", trade_id.to_string())
+        .assert_json_path("data.validation_status", "VALID");
+
+    app.get("/api/v1/signals/not-a-valid-uuid")
+        .acting_as(&owner)
+        .await
+        .assert_status(404);
+
+    app.get(format!("/api/v1/signals/{signal_id}"))
+        .acting_as(&intruder)
+        .await
+        .assert_status(404);
+
+    // Cross-user 404 on approve and reject
+    app.post(format!("/api/v1/trades/{trade_id}/approve"))
+        .acting_as(&intruder)
+        .await
+        .assert_status(404);
+
+    app.post(format!("/api/v1/trades/{trade_id}/reject"))
+        .acting_as(&intruder)
+        .await
+        .assert_status(404);
+
+    assert_eq!(Trade::find_or_fail(trade_id).await?.status, "PENDING_APPROVAL");
+    assert_eq!(Order::query().filter(Order::trade_id.eq(trade_id)).count().await?, 0);
+
+    // Cross-user 404 when passing another user's exchange_account_id to API or web parse endpoints
+    app.post("/api/v1/signals/parse")
+        .acting_as(&intruder)
+        .json(json!({
+            "raw_message": signal_text,
+            "exchange_account_id": owner_account.id,
+        }))
+        .await
+        .assert_status(404);
+
+    app.post("/signals")
+        .acting_as(&intruder)
+        .from("/signals")
+        .form(json!({
+            "raw_text": signal_text,
+            "exchange_account_id": owner_account.id,
+        }))
+        .await
+        .assert_status(404);
+
+    assert_eq!(
+        Signal::query().filter(Signal::user_id.eq(intruder.id)).count().await?,
+        0
+    );
+    assert_eq!(Trade::query().filter(Trade::user_id.eq(intruder.id)).count().await?, 0);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn http_concurrent_double_click_approve_allows_only_single_execution(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    UserTradingProfile::factory()
+        .for_(UserTradingProfile::user, &user)
+        .create()
+        .await?;
+    let account = ExchangeAccount::factory()
+        .for_(ExchangeAccount::user, &user)
+        .default_account()
+        .create()
+        .await?;
+    redis_risk::clear_circuit_breaker_data(account.id).await?;
+
+    let parse_res = app
+        .post("/api/v1/signals/parse")
+        .acting_as(&user)
+        .json(json!({
+            "raw_message": "Pair: PEPE/USDT\nSide: LONG\nEntry: 0.0100\nSL: 0.0097\nTP1: 0.0103\nTP2: 0.0106\nTP3: 0.0110\nLeverage: 15x",
+            "exchange_account_id": account.id,
+        }))
+        .await;
+    parse_res.assert_status(201);
+    let trade_id =
+        Uuid::parse_str(parse_res.json()["data"]["trade_id"].as_str().expect("trade id")).expect("valid trade uuid");
+
+    let approve_path = format!("/api/v1/trades/{trade_id}/approve");
+    let (res_a, res_b) = tokio::join!(
+        app.post(&approve_path).acting_as(&user),
+        app.post(&approve_path).acting_as(&user),
+    );
+
+    let mut success_count = 0;
+    let mut conflict_count = 0;
+
+    for res in [res_a, res_b] {
+        if res.status().as_u16() == 200 {
+            res.assert_json_path("success", true)
+                .assert_json_path("data.status", "OPEN");
+            success_count += 1;
+        } else {
+            res.assert_status(409).assert_json_path("success", false);
+            let body = res.json();
+            let code = body["error"]["code"].as_str().unwrap_or("");
+            assert!(
+                matches!(code, "DUPLICATE_ACTION_IN_PROGRESS" | "INVALID_TRADE_STATE"),
+                "unexpected conflict error code: {body}"
+            );
+            conflict_count += 1;
+        }
+    }
+
+    assert_eq!(success_count, 1, "exactly one HTTP approve request must succeed");
+    assert_eq!(conflict_count, 1, "second HTTP approve request must fail with 409");
+
+    let trade = Trade::find_or_fail(trade_id).await?;
+    assert_eq!(trade.status, "OPEN");
+
+    let orders = Order::query().filter(Order::trade_id.eq(trade_id)).get().await?;
+    assert_eq!(orders.len(), 2, "must record only 1 ENTRY and 1 SL order");
 
     Ok(())
 }

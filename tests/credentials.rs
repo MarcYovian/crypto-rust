@@ -667,3 +667,71 @@ async fn crypto_vault_fails_closed_when_master_key_missing_or_iterations_too_low
 
     Ok(())
 }
+
+#[laravel::test]
+async fn web_credentials_enforce_cross_user_404_without_mutating_target(app: Application) -> laravel::Result<()> {
+    let owner = User::factory().create().await?;
+    let intruder = User::factory().create().await?;
+
+    let first_res = app
+        .post("/api/v1/users/credentials")
+        .acting_as(&owner)
+        .json(json!({
+            "exchange_code": "MOCK",
+            "label": "Owner Default Key",
+            "is_testnet": true,
+            "is_default": true,
+            "api_key": "mockOwnerFirstKey12345",
+            "api_secret": "mockOwnerFirstSecret12345",
+        }))
+        .await;
+    first_res.assert_status(201);
+    let first_id: laravel::str::Uuid = first_res.json()["data"]["exchange_account"]["id"]
+        .as_str()
+        .expect("first account id")
+        .parse()
+        .expect("valid uuid");
+
+    let second_res = app
+        .post("/api/v1/users/credentials")
+        .acting_as(&owner)
+        .json(json!({
+            "exchange_code": "MOCK",
+            "label": "Owner Secondary Key",
+            "is_testnet": true,
+            "is_default": false,
+            "api_key": "mockOwnerSecondKey12345",
+            "api_secret": "mockOwnerSecondSecret12345",
+        }))
+        .await;
+    second_res.assert_status(201);
+    let second_id: laravel::str::Uuid = second_res.json()["data"]["exchange_account"]["id"]
+        .as_str()
+        .expect("second account id")
+        .parse()
+        .expect("valid uuid");
+
+    app.post(format!("/credentials/{second_id}/default"))
+        .acting_as(&intruder)
+        .from("/credentials")
+        .await
+        .assert_status(404);
+
+    app.delete(format!("/credentials/{first_id}"))
+        .acting_as(&intruder)
+        .from("/credentials")
+        .await
+        .assert_status(404);
+
+    let first_after = ExchangeAccount::find_or_fail(first_id).await?;
+    let second_after = ExchangeAccount::find_or_fail(second_id).await?;
+    assert!(first_after.is_default, "owner default account must remain default");
+    assert!(
+        !second_after.is_default,
+        "owner secondary account must stay non-default"
+    );
+    assert!(ExchangeCredentialSecret::find(first_id).await?.is_some());
+    assert!(ExchangeCredentialSecret::find(second_id).await?.is_some());
+
+    Ok(())
+}

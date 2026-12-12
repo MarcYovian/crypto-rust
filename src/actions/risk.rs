@@ -636,6 +636,12 @@ pub async fn reset_circuit_breaker(
     let account = ExchangeAccount::find_or_fail(exchange_account_id).await?;
     user.authorize(ExchangeAccountPolicy::update, &account).await?;
 
+    if let Some(profile) = UserTradingProfile::find(user.id).await?
+        && profile.is_bot_paused
+    {
+        return Err(RiskActionError::BotPaused);
+    }
+
     let lock_key = redis_risk::reset_lock_key(exchange_account_id);
     let lock_token = match redis_risk::acquire_lock(&lock_key, 10).await {
         Ok(Some(token)) => Some(token),

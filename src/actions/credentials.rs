@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::actions::risk::record_audit_event;
+use crate::exchange::errors::sanitize_upstream_message;
 use crate::exchange::{ConnectorRegistry, ExchangeCredentials, ExchangeError, ExchangeProvider};
 use crate::models::{Exchange, ExchangeAccount, ExchangeAccountPolicy, ExchangeCredentialSecret, User};
 use crate::services::crypto_vault::{CryptoVault, SecretString, VaultError};
@@ -414,22 +415,27 @@ fn map_verify_exchange_error(err: ExchangeError) -> CredentialActionError {
         ExchangeError::RateLimited { retry_after_ms } => CredentialActionError::UpstreamError(format!(
             "Exchange rate limit exceeded; retry after {retry_after_ms} ms."
         )),
-        ExchangeError::NetworkTimeoutOrTransport(msg) | ExchangeError::UpstreamError(msg) => {
-            CredentialActionError::UpstreamError(msg)
+        ExchangeError::NetworkTimeoutOrTransport(_) => CredentialActionError::UpstreamError(
+            "Exchange network timeout or transport error; please retry.".to_owned(),
+        ),
+        ExchangeError::UpstreamUnavailable(status, _) => {
+            CredentialActionError::UpstreamError(format!("Exchange service unavailable (HTTP {status}); please retry."))
         }
-        ExchangeError::UpstreamUnavailable(status, msg) => {
-            CredentialActionError::UpstreamError(format!("HTTP {status}: {msg}"))
-        }
+        ExchangeError::UpstreamError(msg) => CredentialActionError::UpstreamError(sanitize_upstream_message(&msg)),
         ExchangeError::InsufficientMargin { code, message }
         | ExchangeError::ImmediateTriggerRejected { code, message }
         | ExchangeError::PositionModeConflict { code, message }
-        | ExchangeError::AlgoOrderRejected { code, message } => {
-            CredentialActionError::UpstreamError(format!("Exchange error ({code}): {message}"))
-        }
-        ExchangeError::FilterViolation { field, message } => {
-            CredentialActionError::UpstreamError(format!("Validation error on {field}: {message}"))
-        }
+        | ExchangeError::AlgoOrderRejected { code, message } => CredentialActionError::UpstreamError(format!(
+            "Exchange error ({code}): {}",
+            sanitize_upstream_message(&message)
+        )),
+        ExchangeError::FilterViolation { field, message } => CredentialActionError::UpstreamError(format!(
+            "Validation error on {field}: {}",
+            sanitize_upstream_message(&message)
+        )),
         ExchangeError::OrderNotFound => CredentialActionError::UpstreamError("Order not found".to_owned()),
-        ExchangeError::SymbolNotFound(sym) => CredentialActionError::UpstreamError(format!("Symbol not found: {sym}")),
+        ExchangeError::SymbolNotFound(sym) => {
+            CredentialActionError::UpstreamError(format!("Symbol not found: {}", sanitize_upstream_message(&sym)))
+        }
     }
 }
