@@ -1478,7 +1478,6 @@ fn parse_tran_id(val: Option<&Value>) -> Result<Option<String>, ExchangeError> {
     }
 }
 
-
 fn default_both() -> String {
     "BOTH".to_owned()
 }
