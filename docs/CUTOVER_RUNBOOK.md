@@ -261,6 +261,7 @@ Aligned with [RISK_REGISTER.md Section 8](./RISK_REGISTER.md#8-pre-cutover-go--n
 - `[ ]` **48-Hour Testnet Soak Test Passed (`WBS-5.6`):** `>= 20` full trade cycles, `0` naked positions, `0` false reconcile SL, `0` `-1021`, `listenKey` keep-alive stable `> 48h`.
 - `[ ]` **Shadow Run & Vault v2 Ready (`WBS-5.7`):** Parity `< 1%` unexplained mismatch vs `crypto-bot-v2`; target tenants re-onboarded with `encryption_version = 2` and `can_withdraw = false`.
 - `[ ]` **`prod` Multi-Stage Image Verified:** `docker build --target prod` (`debian:trixie-slim`, non-root `appuser` UID 1000) builds cleanly and boots `serve`, `market:ingest`, `queue:work`, `autopilot:run`, `schedule:work`.
+- `[ ]` **Production `.env` Hardening Applied:** `APP_ENV=production`, `APP_DEBUG=false`, `SESSION_SECURE_COOKIE=true`, `EXCHANGE_CONNECTOR_DRIVER=binance`, and non-empty `VAULT_MASTER_KEY` verified (startup guard rejects `mock` driver or empty `VAULT_MASTER_KEY` when `APP_ENV=production`).
 - `[ ]` **Backups & Rollback Script Staged:** `crypto-bot-v2` PG 16 backup and `crypto-rust` PG 17 snapshot verified; rollback `setWebhook` command and Cloudflare Tunnel target ready (`< 2 min` RTO).
 - `[ ]` **Maintenance Window Confirmed:** Low-volatility window (weekend / early Asia session) confirmed with operators on standby.
 
@@ -268,7 +269,19 @@ Aligned with [RISK_REGISTER.md Section 8](./RISK_REGISTER.md#8-pre-cutover-go--n
 
 #### 1. Dockerfile Stage Contract ([Dockerfile](../Dockerfile))
 - `builder` stage installs JS dependencies (`npm ci`), builds Vite Plus + Inertia v3 assets (`npm run build`), and compiles release binary (`cargo build --release` -> `/app/target/release/crypto-rust`).
-- `prod` stage uses `debian:trixie-slim` (matching `rust:latest` Debian 13 trixie `glibc`), installs only `ca-certificates`, `curl`, `libpq5`, `libssl3t64`, creates non-root `appuser` (UID `1000`), sets `USER appuser`, copies `/app/crypto-rust`, `/app/public`, and `/app/resources`, and runs `/app/crypto-rust serve --host 0.0.0.0 --port 8000`.
+- `prod` stage uses `debian:trixie-slim` (matching `rust:1.100-trixie` Debian 13 trixie `glibc`), installs only `ca-certificates`, `curl`, `libpq5`, `libssl3t64`, creates non-root `appuser` (UID `1000`), sets `USER appuser`, copies `/app/crypto-rust`, `/app/public`, and `/app/resources`, and runs `/app/crypto-rust serve --host 0.0.0.0 --port 8000`.
+
+#### 1b. Production Environment Hardening (`.env`)
+Verify these mandatory production flags before starting `prod` containers:
+```dotenv
+APP_ENV=production
+APP_DEBUG=false
+APP_URL=https://<prod-domain>
+SESSION_SECURE_COOKIE=true
+EXCHANGE_CONNECTOR_DRIVER=binance
+VAULT_MASTER_KEY=<unique 32+ byte production vault key>
+```
+Startup validation in `src/app.rs` aborts boot if `APP_ENV=production` is paired with `EXCHANGE_CONNECTOR_DRIVER=mock` or a missing/empty `VAULT_MASTER_KEY`.
 
 #### 2. Production Compose Configuration Note
 Because [docker-compose.yml](../docker-compose.yml) defines `target: dev` and `command: ["cargo", "run", "--", "..."]` (whereas the `prod` image contains only `/app/crypto-rust` without `cargo` or source trees), deploy using a production override file (e.g., `docker-compose.prod.yml`) that switches `build.target: prod`, removes source bind-mount `.:/app`, and invokes the compiled binary directly:

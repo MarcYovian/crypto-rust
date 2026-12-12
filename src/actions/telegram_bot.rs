@@ -9,10 +9,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::actions::execution;
+use crate::actions::risk::RiskActionError;
 use crate::actions::{credentials, lifecycle, settings, telegram as linking};
+use crate::exchange::errors::sanitize_upstream_message;
 use crate::exchange::registry::ConnectorRegistry;
 use crate::models::{Trade, User, UserTelegramIdentity, UserTradingProfile};
 use crate::services::crypto_vault::{CryptoVault, EncryptedCredentials, SecretString};
+use crate::services::position_sizer::PositionSizerError;
 use crate::services::telegram as tg;
 
 const MENU_STATUS: &str = "📊 Status & Saldo";
@@ -376,7 +379,8 @@ async fn approve_trade(user: &User, trade_id: Uuid, chat_id: i64) -> laravel::Re
         }
         Err(err) => {
             tracing::warn!(trade_id = %trade_id, error = %err, "Telegram approve failed");
-            reply(chat_id, format!("❌ Gagal mengeksekusi trade: {err}")).await
+            let summary = format_execution_error_for_user(&err);
+            reply(chat_id, format!("❌ Gagal mengeksekusi trade: {summary}")).await
         }
     }
 }
@@ -386,7 +390,8 @@ async fn reject_trade(user: &User, trade_id: Uuid, chat_id: i64) -> laravel::Res
         Ok(_) => reply(chat_id, "🚫 Trade ditolak.").await,
         Err(err) => {
             tracing::warn!(trade_id = %trade_id, error = %err, "Telegram reject failed");
-            reply(chat_id, format!("❌ Gagal menolak trade: {err}")).await
+            let summary = format_execution_error_for_user(&err);
+            reply(chat_id, format!("❌ Gagal menolak trade: {summary}")).await
         }
     }
 }
@@ -400,7 +405,8 @@ async fn close_trade(user: &User, trade_id: Uuid, chat_id: i64) -> laravel::Resu
         }
         Err(err) => {
             tracing::warn!(trade_id = %trade_id, error = %err, "Telegram close failed");
-            reply(chat_id, format!("❌ Gagal menutup posisi: {err}")).await
+            let summary = format_lifecycle_error_for_user(&err);
+            reply(chat_id, format!("❌ Gagal menutup posisi: {summary}")).await
         }
     }
 }
@@ -681,7 +687,8 @@ async fn handle_wizard(
                 }
                 Err(err) => {
                     tracing::warn!(user_id = user.id, error = %err, "Telegram onboarding verification failed");
-                    reply(chat_id, format!("❌ Verifikasi gagal: {err}")).await
+                    let summary = format_credential_error_for_user(&err);
+                    reply(chat_id, format!("❌ Verifikasi gagal: {summary}")).await
                 }
             }
         }
@@ -853,6 +860,47 @@ fn human_status(status: &str) -> &str {
     }
 }
 
+fn format_execution_error_for_user(err: &execution::ExecutionError) -> String {
+    match err {
+        execution::ExecutionError::Laravel(_) | execution::ExecutionError::Risk(RiskActionError::Laravel(_)) => {
+            "Terjadi kesalahan internal. Silakan coba lagi.".to_owned()
+        }
+        execution::ExecutionError::Vault(_) => "Gagal mendekripsi kredensial exchange.".to_owned(),
+        execution::ExecutionError::Exchange(ex)
+        | execution::ExecutionError::PositionSizer(PositionSizerError::Exchange(ex)) => ex.user_summary(),
+        execution::ExecutionError::BracketDeploymentFailed(msg) => {
+            format!("Bracket order gagal: {}", sanitize_upstream_message(msg))
+        }
+        other => sanitize_upstream_message(&other.to_string()),
+    }
+}
+
+fn format_lifecycle_error_for_user(err: &lifecycle::LifecycleError) -> String {
+    match err {
+        lifecycle::LifecycleError::Laravel(_) | lifecycle::LifecycleError::Risk(RiskActionError::Laravel(_)) => {
+            "Terjadi kesalahan internal. Silakan coba lagi.".to_owned()
+        }
+        lifecycle::LifecycleError::Execution(exec_err) => format_execution_error_for_user(exec_err),
+        lifecycle::LifecycleError::Exchange(ex) => ex.user_summary(),
+        lifecycle::LifecycleError::BracketDeploymentFailed(msg) => {
+            format!("Bracket order gagal: {}", sanitize_upstream_message(msg))
+        }
+        other => sanitize_upstream_message(&other.to_string()),
+    }
+}
+
+fn format_credential_error_for_user(err: &credentials::CredentialActionError) -> String {
+    match err {
+        credentials::CredentialActionError::Internal(_) | credentials::CredentialActionError::Vault(_) => {
+            "Terjadi kesalahan internal. Silakan coba lagi.".to_owned()
+        }
+        credentials::CredentialActionError::UpstreamError(msg) => {
+            format!("Verifikasi exchange gagal: {}", sanitize_upstream_message(msg))
+        }
+        other => sanitize_upstream_message(&other.to_string()),
+    }
+}
+
 fn to_db_decimal(value: Decimal) -> laravel::Result<LaravelDecimal> {
     execution::to_laravel_decimal(value).map_err(|err| laravel::Error::msg(err.to_string()))
 }
@@ -909,5 +957,24 @@ mod tests {
         let decoded: StoredCredentials = serde_json::from_str(&json).expect("deserialize");
         let restored = EncryptedCredentials::from(decoded);
         assert_eq!(restored, encrypted);
+    }
+
+    #[test]
+    fn telegram_error_formatters_redact_internal_and_upstream_secrets() {
+        let ex_err = execution::ExecutionError::Exchange(crate::exchange::ExchangeError::UpstreamUnavailable(
+            502,
+            "<html>https://internal.proxy/ws?token=secret123</html>".to_owned(),
+        ));
+        let formatted_exec = format_execution_error_for_user(&ex_err);
+        assert_eq!(formatted_exec, "Exchange service unavailable (HTTP 502)");
+        assert!(!formatted_exec.contains("internal.proxy"));
+        assert!(!formatted_exec.contains("secret123"));
+
+        let cred_err = credentials::CredentialActionError::UpstreamError(
+            "POST https://fapi.binance.com failed X-MBX-APIKEY=mykey123".to_owned(),
+        );
+        let formatted_cred = format_credential_error_for_user(&cred_err);
+        assert!(!formatted_cred.contains("fapi.binance.com"));
+        assert!(!formatted_cred.contains("mykey123"));
     }
 }

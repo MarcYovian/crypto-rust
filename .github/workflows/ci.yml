@@ -91,3 +91,165 @@ jobs:
 
             - name: Build assets
               run: npm run build
+
+    security:
+        name: Security
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  fetch-depth: 0
+
+            - name: Secret scan (gitleaks)
+              uses: gitleaks/gitleaks-action@v2
+              env:
+                  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+            - name: Audit Rust dependencies
+              uses: rustsec/audit-check@v2
+              with:
+                  token: ${{ secrets.GITHUB_TOKEN }}
+
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 22
+                  cache: npm
+
+            - name: Audit npm dependencies
+              # Gate on critical CVEs; vgpu@0.6.0 transitively pulls a dev-only MCP SDK high advisory with no non-breaking fix.
+              run: npm audit --audit-level=critical
+
+    e2e:
+        name: E2E
+        # Pin to ubuntu-24.04 (Noble) to match Playwright 1.50.0 OS support (ubuntu-latest is 26.04).
+        runs-on: ubuntu-24.04
+        services:
+            postgres:
+                image: timescale/timescaledb:latest-pg17
+                env:
+                    POSTGRES_PASSWORD: password
+                    POSTGRES_DB: crypto_rust
+                ports:
+                    - 5432:5432
+                options: >-
+                    --health-cmd "pg_isready -U postgres -d crypto_rust"
+                    --health-interval 5s
+                    --health-timeout 5s
+                    --health-retries 10
+            redis:
+                image: redis:7-alpine
+                ports:
+                    - 6379:6379
+                options: >-
+                    --health-cmd "redis-cli ping"
+                    --health-interval 5s
+                    --health-timeout 5s
+                    --health-retries 10
+        env:
+            CARGO_TERM_COLOR: always
+            CARGO_INCREMENTAL: 0
+            CARGO_BUILD_BUILD_DIR: '{workspace-root}/target'
+            APP_NAME: CryptoRust
+            APP_ENV: testing
+            APP_DEBUG: 'false'
+            APP_URL: http://127.0.0.1:8095
+            E2E_BASE_URL: http://127.0.0.1:8095
+            LOG_CHANNEL: stderr
+            LOG_LEVEL: info
+            DB_CONNECTION: postgres
+            DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/crypto_rust
+            REDIS_URL: redis://127.0.0.1:6379
+            SESSION_DRIVER: database
+            CACHE_STORE: database
+            QUEUE_CONNECTION: database
+            INERTIA_SSR: 'false'
+            BCRYPT_ROUNDS: '4'
+            MAIL_MAILER: log
+            SMS_SENDER: log
+            BROADCAST_CONNECTION: log
+            EXCHANGE_CONNECTOR_DRIVER: mock
+            BINANCE_FAPI_URL: ''
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Install native build dependencies
+              run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpq-dev libssl-dev pkg-config
+
+            - uses: dtolnay/rust-toolchain@stable
+
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  cache-on-failure: true
+
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 22
+                  cache: npm
+
+            - name: Install frontend dependencies and build assets
+              run: |
+                  npm ci
+                  npm run build
+
+            - name: Install Playwright Chromium
+              run: npx playwright install --with-deps chromium
+
+            - name: Build Rust binary
+              run: cargo build --bin crypto-rust
+
+            - name: Generate ephemeral CI secrets
+              run: |
+                  echo "APP_KEY=base64:$(openssl rand -base64 32)" >> "$GITHUB_ENV"
+                  echo "VAULT_MASTER_KEY=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+
+            - name: Run database migrations
+              run: ./target/debug/crypto-rust migrate
+
+            - name: Run Playwright E2E suite
+              run: |
+                  set -euo pipefail
+                  SERVER_LOG="/tmp/crypto-rust-e2e-server.log"
+                  ./target/debug/crypto-rust serve --host 127.0.0.1 --port 8095 >"$SERVER_LOG" 2>&1 &
+                  SERVER_PID=$!
+
+                  cleanup() {
+                      local exit_code=$?
+                      if [ "$exit_code" -ne 0 ] && [ -f "$SERVER_LOG" ]; then
+                          echo "=== Server log (last 100 lines) ==="
+                          tail -n 100 "$SERVER_LOG" || true
+                      fi
+                      if kill -0 "$SERVER_PID" 2>/dev/null; then
+                          kill "$SERVER_PID" 2>/dev/null || true
+                          wait "$SERVER_PID" 2>/dev/null || true
+                      fi
+                  }
+                  trap cleanup EXIT
+
+                  READY=0
+                  for i in $(seq 1 30); do
+                      if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+                          echo "Server process exited prematurely."
+                          exit 1
+                      fi
+                      if curl -fsS http://127.0.0.1:8095/api/v1/health/live >/dev/null 2>&1; then
+                          READY=1
+                          break
+                      fi
+                      sleep 1
+                  done
+
+                  if [ "$READY" -ne 1 ]; then
+                      echo "Timed out waiting for http://127.0.0.1:8095/api/v1/health/live"
+                      exit 1
+                  fi
+
+                  npm run test:e2e
+
+            - name: Upload Playwright report
+              if: ${{ !cancelled() }}
+              uses: actions/upload-artifact@v4
+              with:
+                  name: playwright-report
+                  path: playwright-report/
+                  if-no-files-found: warn
+                  retention-days: 7

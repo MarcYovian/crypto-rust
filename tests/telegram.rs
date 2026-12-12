@@ -623,3 +623,138 @@ async fn webhook_rate_limits_above_60_requests_per_minute(app: Application) -> l
 
     Ok(())
 }
+
+#[laravel::test]
+async fn web_profile_telegram_link_token_and_unlink_parity_work(app: Application) -> laravel::Result<()> {
+    let user = User::factory()
+        .create()
+        .email("tg-web@example.com")
+        .password("SecretPass123!")
+        .await?;
+    UserTradingProfile::factory()
+        .for_(UserTradingProfile::user, &user)
+        .create()
+        .await?;
+
+    let login_res = app
+        .post("/login")
+        .form(json!({
+            "email": "tg-web@example.com",
+            "password": "SecretPass123!",
+        }))
+        .await;
+    login_res.assert_redirect_to("/dashboard");
+
+    // 1. POST /profile/telegram/link-token -> 302 to /profile with flash.telegram_link_token + Redis key
+    let link_res = app
+        .post("/profile/telegram/link-token")
+        .with_cookies_from(&login_res)
+        .from("/profile")
+        .await;
+    link_res
+        .assert_status(302)
+        .assert_redirect_to("/profile")
+        .assert_session_has(
+            "success",
+            "Telegram linking token generated. Send /start <token> to the bot within 10 minutes.",
+        );
+
+    let profile_page = app.get("/profile").with_cookies_from(&link_res).await;
+    let inertia_page = profile_page.assert_status(200).assert_inertia();
+    assert_eq!(inertia_page.page().component, "Profile/Index");
+
+    let token = inertia_page.page().props["flash"]["telegram_link_token"]
+        .as_str()
+        .expect("flash.telegram_link_token must be present")
+        .to_owned();
+    assert_eq!(token.len(), 32);
+    assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    let stored_user_id = redis::get(format!("tg:link:{token}")).await?;
+    assert_eq!(stored_user_id.as_deref(), Some(user.id.to_string().as_str()));
+
+    // Link identity via webhook /start <token>
+    let tg_user_id = unique_tg_id();
+    let chat_id = tg_user_id + 77;
+    app.post("/api/v1/webhooks/telegram")
+        .header("x-telegram-bot-api-secret-token", TEST_TELEGRAM_WEBHOOK_SECRET)
+        .json(telegram_message_payload(
+            unique_update_id(),
+            tg_user_id,
+            chat_id,
+            Some("web_parity_trader"),
+            Some("WebParity"),
+            &format!("/start {token}"),
+        ))
+        .await
+        .assert_status(200)
+        .assert_json_path("data.status", "QUEUED");
+
+    assert!(UserTelegramIdentity::find(user.id).await?.is_some());
+
+    // 2. DELETE /profile/telegram -> 302 to /profile + DB deletion + TELEGRAM_UNLINKED audit log
+    let unlink_res = app
+        .delete("/profile/telegram")
+        .with_cookies_from(&login_res)
+        .from("/profile")
+        .await;
+    unlink_res
+        .assert_status(302)
+        .assert_redirect_to("/profile")
+        .assert_session_has("success", "Telegram account unlinked successfully.");
+
+    assert!(UserTelegramIdentity::find(user.id).await?.is_none());
+
+    let unlinked_events = TradeEvent::query()
+        .filter(TradeEvent::user_id.eq(user.id) & TradeEvent::event_type.eq("TELEGRAM_UNLINKED"))
+        .get()
+        .await?;
+    assert_eq!(unlinked_events.len(), 1);
+    assert_eq!(unlinked_events[0].payload["telegram_user_id"], tg_user_id);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn api_delete_telegram_unlinks_identity_and_records_audit(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let tg_user_id = unique_tg_id();
+    let chat_id = tg_user_id + 88;
+
+    UserTelegramIdentity::factory()
+        .for_(UserTelegramIdentity::user, &user)
+        .state(move |identity, _| {
+            identity
+                .telegram_user_id(tg_user_id)
+                .telegram_chat_id(chat_id)
+                .telegram_username(Some("api_unlink_user".to_owned()))
+        })
+        .create()
+        .await?;
+
+    app.delete("/api/v1/users/telegram")
+        .acting_as(&user)
+        .header("x-trace-id", "trace-tg-api-unlink-1")
+        .await
+        .assert_status(200)
+        .assert_header("x-trace-id", "trace-tg-api-unlink-1")
+        .assert_json_path("success", true)
+        .assert_json_path("data.unlinked", true);
+
+    assert!(UserTelegramIdentity::find(user.id).await?.is_none());
+
+    let unlinked_events = TradeEvent::query()
+        .filter(TradeEvent::user_id.eq(user.id) & TradeEvent::event_type.eq("TELEGRAM_UNLINKED"))
+        .get()
+        .await?;
+    assert_eq!(unlinked_events.len(), 1);
+    assert_eq!(unlinked_events[0].payload["telegram_user_id"], tg_user_id);
+
+    // Unlinking again when no identity exists returns 404
+    app.delete("/api/v1/users/telegram")
+        .acting_as(&user)
+        .await
+        .assert_status(404);
+
+    Ok(())
+}

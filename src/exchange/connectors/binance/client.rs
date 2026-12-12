@@ -183,7 +183,7 @@ impl BinanceClient {
             .connect_timeout(config.connect_timeout)
             .timeout(config.request_timeout)
             .build()
-            .map_err(|err| ExchangeError::NetworkTimeoutOrTransport(err.to_string()))?;
+            .map_err(|_| ExchangeError::NetworkTimeoutOrTransport("HTTP client initialization failed".to_owned()))?;
 
         Ok(Self {
             http,

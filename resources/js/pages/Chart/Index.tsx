@@ -1416,6 +1416,7 @@ export default function ChartIndex({
             bottomBar={bottomBar}
         >
             <Head title={selectedInstrument ? `${selectedInstrument.ticker} · Chart Terminal` : 'Chart Terminal'} />
+            <h1 className="sr-only">Chart Terminal</h1>
 
             {/* Floating Toast / Error Feedback */}
             {(toastMessage || errorBanner || alertToasts.length > 0) && (

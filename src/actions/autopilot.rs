@@ -522,6 +522,8 @@ struct TradeIdRow {
     id: Uuid,
 }
 
+const LEGACY_AUTOPILOT_HEARTBEAT_KEY: &str = "worker:heartbeat";
+
 /// Records that the autopilot loop is alive, for health checks.
 pub async fn write_heartbeat(name: &str) -> laravel::Result<()> {
     let key = format!("worker:heartbeat:{name}");
@@ -530,12 +532,30 @@ pub async fn write_heartbeat(name: &str) -> laravel::Result<()> {
         "timestamp": laravel::now().timestamp().as_second(),
     })
     .to_string();
+
+    if name == "autopilot" {
+        const HEARTBEAT_TTL_SECS: u64 = 120;
+        let () = laravel::redis::default_connection()?
+            .pipeline(|pipe| {
+                pipe.set_ex(&key, &payload, HEARTBEAT_TTL_SECS).ignore();
+                pipe.set_ex(LEGACY_AUTOPILOT_HEARTBEAT_KEY, &payload, HEARTBEAT_TTL_SECS)
+                    .ignore();
+            })
+            .await?;
+        return Ok(());
+    }
+
     laravel::redis::set_ex(&key, payload, 2.minutes()).await
 }
 
-/// Clears the stored mark-price heartbeat when the daemon stops.
+/// Clears the stored autopilot heartbeat when the daemon stops.
 pub async fn clear_heartbeat(name: &str) -> laravel::Result<()> {
-    let _ = laravel::redis::del(format!("worker:heartbeat:{name}")).await;
+    let key = format!("worker:heartbeat:{name}");
+    if name == "autopilot" {
+        let _ = laravel::redis::del(&[key.as_str(), LEGACY_AUTOPILOT_HEARTBEAT_KEY]).await;
+    } else {
+        let _ = laravel::redis::del(key).await;
+    }
     Ok(())
 }
 
