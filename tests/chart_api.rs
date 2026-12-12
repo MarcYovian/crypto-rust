@@ -108,6 +108,58 @@ async fn chart_routes_require_authentication(app: Application) -> laravel::Resul
 }
 
 #[laravel::test]
+async fn ws_rejects_missing_or_mismatched_origin_with_403(app: Application) -> laravel::Result<()> {
+    let auth_user = User::factory().create().await?;
+
+    // Missing Origin on WebSocket upgrade request is rejected with 403.
+    app.get("/ws")
+        .acting_as(&auth_user)
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-version", "13")
+        .await
+        .assert_status(403);
+
+    // Mismatched Origin on WebSocket upgrade request is rejected with 403.
+    app.get("/ws")
+        .acting_as(&auth_user)
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-version", "13")
+        .header("origin", "https://evil.example")
+        .await
+        .assert_status(403);
+
+    // Mismatched port Origin is also rejected with 403.
+    app.get("/ws")
+        .acting_as(&auth_user)
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-version", "13")
+        .header("origin", "http://localhost:9999")
+        .await
+        .assert_status(403);
+
+    // Matching APP_URL Origin passes origin validation (reaches OnUpgrade check -> 426 in TestRequest).
+    let app_origin = app.config().app.url.clone();
+    let allowed_res = app
+        .get("/ws")
+        .acting_as(&auth_user)
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-version", "13")
+        .header("origin", &app_origin)
+        .await;
+    assert_ne!(allowed_res.status().as_u16(), 403);
+
+    Ok(())
+}
+
+#[laravel::test]
 async fn instruments_index_returns_active_filtered_list(app: Application) -> laravel::Result<()> {
     let user = User::factory().create().await?;
 
@@ -1561,6 +1613,67 @@ async fn instruments_default_without_all_does_not_trigger_sync() -> laravel::Res
         assert!(!list.is_empty());
         assert!(list.iter().all(|item| item["is_streaming"] == json!(true)));
         assert!(list.iter().all(|item| item["id"] != json!(non_streaming.id)));
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    server.verify().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn candles_endpoint_handles_extreme_to_timestamp_without_overflow_and_caps_1m_pages() -> laravel::Result<()> {
+    let server = MockServer::start().await;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs() as i64;
+    let base_secs = (now_secs - 5 * 86_400).div_euclid(60) * 60;
+
+    // Return a full 1500-row page on each call to exercise the M1 hydration page cap.
+    let full_page: Vec<serde_json::Value> = (0..1500_i64)
+        .map(|i| {
+            let open_ms = (base_secs + i * 60) * 1_000;
+            kline_row(open_ms, open_ms + 59_999, "100", "105", "99", "102", "1")
+        })
+        .collect();
+
+    Mock::given(method("GET"))
+        .and(path("/fapi/v1/klines"))
+        .and(query_param("interval", "1m"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(full_page))
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let app = app::testing::configure()
+        .with_env("BINANCE_FAPI_URL", server.uri())
+        .create();
+
+    app.scope(async || {
+        let user = User::factory().create().await?;
+        let instrument = Instrument::factory().binance().streaming().create().await?;
+
+        // Extreme i64::MAX `to` timestamp must not panic or overflow.
+        app.get(format!(
+            "/api/v1/candles?instrument_id={}&tf=1m&to={}&limit=10",
+            instrument.id,
+            i64::MAX
+        ))
+        .acting_as(&user)
+        .await
+        .assert_status(200);
+
+        // Wide M1 hydration range (>3000 minutes) must cap outbound Binance REST pages at MAX_1M_HYDRATION_REQUESTS (3).
+        let to_ts = base_secs + 6_000 * 60;
+        app.get(format!(
+            "/api/v1/candles?instrument_id={}&tf=1m&to={to_ts}&limit=1000",
+            instrument.id
+        ))
+        .acting_as(&user)
+        .await
+        .assert_status(200);
 
         Ok::<_, laravel::Error>(())
     })

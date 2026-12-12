@@ -603,21 +603,7 @@ async fn handle_wizard(
 
             let api_key = SecretString::new(text.trim().to_owned());
             let empty = SecretString::new(String::new());
-            let vault = match CryptoVault::from_env() {
-                Ok(vault) => vault,
-                Err(err) => {
-                    tracing::warn!(error = %err, "Crypto vault unavailable for Telegram onboarding");
-                    clear_state(user.id).await?;
-                    reply(
-                        chat_id,
-                        "❌ Onboarding API key lewat Telegram sedang tidak tersedia. Gunakan halaman Credentials di dashboard web.",
-                    )
-                    .await?;
-                    return Ok(());
-                }
-            };
-
-            let encrypted = match vault.encrypt_for_user(user.id, &api_key, &empty, None) {
+            let encrypted = match CryptoVault::encrypt_credentials_async(user.id, api_key, empty, None).await {
                 Ok(encrypted) => encrypted,
                 Err(err) => {
                     tracing::warn!(error = %err, "Failed encrypting Telegram onboarding key");
@@ -657,17 +643,7 @@ async fn handle_wizard(
             let stored: StoredCredentials = serde_json::from_str(&stored_json)?;
             let encrypted = EncryptedCredentials::from(stored);
 
-            let vault = match CryptoVault::from_env() {
-                Ok(vault) => vault,
-                Err(err) => {
-                    tracing::warn!(error = %err, "Crypto vault unavailable for Telegram onboarding");
-                    clear_state(user.id).await?;
-                    reply(chat_id, "❌ Onboarding tidak tersedia. Gunakan dashboard web.").await?;
-                    return Ok(());
-                }
-            };
-
-            let decrypted = match vault.decrypt_for_user(user.id, &encrypted) {
+            let decrypted = match CryptoVault::decrypt_credentials_async(user.id, encrypted).await {
                 Ok(credentials) => credentials,
                 Err(err) => {
                     tracing::warn!(error = %err, "Failed decrypting Telegram onboarding key");

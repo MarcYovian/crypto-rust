@@ -3,6 +3,7 @@ use laravel::foundation::ApplicationBuilder;
 
 pub const TEST_TELEGRAM_WEBHOOK_SECRET: &str = "crypto-rust-test-telegram-webhook-secret";
 pub const TEST_INTERNAL_API_TOKEN: &str = "crypto-rust-test-internal-api-token";
+pub const TEST_VAULT_MASTER_KEY: &str = "crypto-rust-test-vault-master-key-v2-32bytes";
 
 /// Create a fresh application for tests, reading `.env.testing` or `.env` with the overrides below.
 pub fn create() -> Application {
@@ -30,7 +31,8 @@ pub fn configure() -> ApplicationBuilder {
             ("SMS_SENDER", "log"),
             ("TELEGRAM_BOT_TOKEN", ""),
             ("TELEGRAM_WEBHOOK_SECRET", TEST_TELEGRAM_WEBHOOK_SECRET),
-            ("VAULT_PBKDF2_ITERATIONS", "10000"),
+            ("VAULT_MASTER_KEY", TEST_VAULT_MASTER_KEY),
+            ("VAULT_PBKDF2_ITERATIONS", "600000"),
             ("WORKFLOW_STORE", "memory"),
         ])
         .refresh_database()

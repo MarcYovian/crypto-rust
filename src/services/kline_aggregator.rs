@@ -77,8 +77,12 @@ impl ChartTimeframe {
     pub const fn bucket_start(self, timestamp_secs: i64) -> i64 {
         let tf_secs = self.seconds();
         match self {
-            Self::W1 => (timestamp_secs - WEEK_EPOCH_OFFSET).div_euclid(tf_secs) * tf_secs + WEEK_EPOCH_OFFSET,
-            _ => timestamp_secs.div_euclid(tf_secs) * tf_secs,
+            Self::W1 => timestamp_secs
+                .saturating_sub(WEEK_EPOCH_OFFSET)
+                .div_euclid(tf_secs)
+                .saturating_mul(tf_secs)
+                .saturating_add(WEEK_EPOCH_OFFSET),
+            _ => timestamp_secs.div_euclid(tf_secs).saturating_mul(tf_secs),
         }
     }
 

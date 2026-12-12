@@ -192,7 +192,7 @@ pub async fn create_credential(
         return Err(CredentialActionError::TradingPermissionMissing);
     }
 
-    let encrypted = CryptoVault::encrypt_credentials(user.id, &input.api_key, &input.api_secret, passphrase.as_ref())?;
+    let encrypted = CryptoVault::encrypt_credentials_async(user.id, input.api_key, input.api_secret, passphrase).await?;
     let api_key_masked = encrypted.api_key_masked.clone();
     let verified_at = laravel::now().timestamp();
     let uid = i64::try_from(user.id).map_err(|_| laravel::Error::msg("invalid user_id"))?;

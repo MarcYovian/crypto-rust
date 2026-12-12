@@ -546,3 +546,36 @@ async fn auth_redirects_preserve_https_behind_trusted_proxy_and_keep_direct_http
 
     Ok(())
 }
+
+#[laravel::test]
+async fn register_rate_limits_repeated_attempts_with_429(app: Application) -> laravel::Result<()> {
+    let attacker_ip: IpAddr = [203, 0, 113, 88].into();
+
+    for idx in 0..5 {
+        app.post("/register")
+            .with_ip(attacker_ip)
+            .header("accept", "application/json")
+            .json(json!({
+                "name": "Spam",
+                "email": format!("spam{idx}@example.com"),
+                "password": "short",
+                "password_confirmation": "short",
+            }))
+            .await
+            .assert_status(422);
+    }
+
+    app.post("/register")
+        .with_ip(attacker_ip)
+        .header("accept", "application/json")
+        .json(json!({
+            "name": "Valid After Limit",
+            "email": "valid_after_limit@example.com",
+            "password": "StrongPassword123!",
+            "password_confirmation": "StrongPassword123!",
+        }))
+        .await
+        .assert_status(429);
+
+    Ok(())
+}

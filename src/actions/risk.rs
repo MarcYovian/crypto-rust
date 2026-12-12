@@ -53,6 +53,9 @@ pub enum RiskActionError {
     #[error("Trading bot is currently paused in your profile settings.")]
     BotPaused,
 
+    #[error("Maximum concurrent active trades limit ({limit}) reached ({active} active).")]
+    MaxConcurrentTradesReached { active: i64, limit: i32 },
+
     #[error("{0}")]
     Laravel(laravel::Error),
 }
@@ -221,6 +224,45 @@ pub async fn assert_trading_allowed(user_id: u64, exchange_account_id: Uuid) -> 
                 );
             }
         }
+    }
+
+    Ok(())
+}
+
+pub async fn assert_within_concurrent_trade_limit(user_id: u64) -> Result<(), RiskActionError> {
+    let uid = i64::try_from(user_id).map_err(|_| laravel::Error::msg("invalid user_id"))?;
+
+    let breach = db::transaction(async |tx| {
+        db::query!(tx, "SELECT id FROM users WHERE id = {uid} FOR UPDATE")
+            .select_one()
+            .await?;
+
+        let max_concurrent = UserTradingProfile::find(user_id)
+            .await?
+            .map(|profile| profile.max_concurrent_trades)
+            .unwrap_or(3)
+            .max(0);
+
+        let active_count: i64 = db::query!(
+            tx,
+            "SELECT COUNT(*) FROM trades
+             WHERE user_id = {uid}
+               AND status IN ('EXECUTING', 'WAITING_ENTRY', 'OPEN', 'PARTIALLY_CLOSED')"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(0);
+
+        if active_count >= i64::from(max_concurrent) {
+            return Ok::<_, laravel::Error>(Some((active_count, max_concurrent)));
+        }
+
+        Ok::<_, laravel::Error>(None)
+    })
+    .await?;
+
+    if let Some((active, limit)) = breach {
+        return Err(RiskActionError::MaxConcurrentTradesReached { active, limit });
     }
 
     Ok(())

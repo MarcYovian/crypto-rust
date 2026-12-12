@@ -21,6 +21,9 @@ const IV_LEN: usize = 12;
 const AUTH_TAG_LEN: usize = 16;
 const DERIVED_KEY_LEN: usize = 32;
 const TEST_FALLBACK_MASTER_KEY: &[u8] = b"crypto-rust-test-vault-master-key-v2-32bytes";
+const SYSTEM_JSON_AAD: &[u8] = b"system:telegram_job";
+const SYSTEM_JSON_INFO: &[u8] = b"system_json";
+const SYSTEM_JSON_VERSION: &str = "v1";
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretString(Zeroizing<String>);
@@ -163,6 +166,16 @@ impl CryptoVault {
         if master_key.is_empty() {
             return Err(VaultError::MissingMasterKey);
         }
+        if master_key.len() < 32 {
+            return Err(VaultError::InvalidMasterKey(
+                "Master key must be at least 32 bytes".to_owned(),
+            ));
+        }
+        #[cfg(not(test))]
+        if pbkdf2_iterations < DEFAULT_PBKDF2_ITERATIONS {
+            return Err(VaultError::InvalidIterations);
+        }
+        #[cfg(test)]
         if pbkdf2_iterations == 0 {
             return Err(VaultError::InvalidIterations);
         }
@@ -187,6 +200,102 @@ impl CryptoVault {
         encrypted: &EncryptedCredentials,
     ) -> Result<DecryptedCredentials, VaultError> {
         Self::from_env()?.decrypt_for_user(user_id, encrypted)
+    }
+
+    pub async fn encrypt_credentials_async(
+        user_id: u64,
+        api_key: SecretString,
+        api_secret: SecretString,
+        passphrase: Option<SecretString>,
+    ) -> Result<EncryptedCredentials, VaultError> {
+        let vault = Self::from_env()?;
+        laravel::task::spawn_blocking(move || {
+            vault.encrypt_for_user(user_id, &api_key, &api_secret, passphrase.as_ref())
+        })
+        .await
+        .map_err(|_| VaultError::EncryptionFailed)?
+    }
+
+    pub async fn decrypt_credentials_async(
+        user_id: u64,
+        encrypted: EncryptedCredentials,
+    ) -> Result<DecryptedCredentials, VaultError> {
+        let vault = Self::from_env()?;
+        laravel::task::spawn_blocking(move || vault.decrypt_for_user(user_id, &encrypted))
+            .await
+            .map_err(|_| VaultError::DecryptionFailed)?
+    }
+
+    pub fn encrypt_system_json(&self, value: &serde_json::Value) -> Result<String, VaultError> {
+        let plaintext = Zeroizing::new(serde_json::to_vec(value).map_err(|_| VaultError::EncryptionFailed)?);
+        let mut salt = [0u8; SALT_LEN];
+        OsRng.fill_bytes(&mut salt);
+        let iv = generate_distinct_iv(&[])?;
+
+        let key = derive_system_key(&self.master_key, &salt)?;
+        let cipher = Aes256Gcm::new_from_slice(&*key).map_err(|_| VaultError::EncryptionFailed)?;
+        let nonce = Nonce::from(iv);
+
+        let mut buffer = plaintext;
+        let tag = cipher
+            .encrypt_in_place_detached(&nonce, SYSTEM_JSON_AAD, &mut buffer)
+            .map_err(|_| VaultError::EncryptionFailed)?;
+        let tag_bytes: [u8; AUTH_TAG_LEN] = tag.into();
+
+        Ok(format!(
+            "{SYSTEM_JSON_VERSION}:{}:{}:{}:{}",
+            BASE64.encode(salt),
+            BASE64.encode(iv),
+            BASE64.encode(&*buffer),
+            BASE64.encode(tag_bytes)
+        ))
+    }
+
+    pub fn decrypt_system_json(&self, sealed: &str) -> Result<serde_json::Value, VaultError> {
+        let mut parts = sealed.split(':');
+        let version = parts
+            .next()
+            .ok_or_else(|| VaultError::MalformedPayload("missing version".into()))?;
+        if version != SYSTEM_JSON_VERSION {
+            return Err(VaultError::MalformedPayload(format!(
+                "unsupported system envelope version: {version}"
+            )));
+        }
+        let salt_b64 = parts
+            .next()
+            .ok_or_else(|| VaultError::MalformedPayload("missing salt".into()))?;
+        let iv_b64 = parts
+            .next()
+            .ok_or_else(|| VaultError::MalformedPayload("missing iv".into()))?;
+        let ct_b64 = parts
+            .next()
+            .ok_or_else(|| VaultError::MalformedPayload("missing ciphertext".into()))?;
+        let tag_b64 = parts
+            .next()
+            .ok_or_else(|| VaultError::MalformedPayload("missing auth_tag".into()))?;
+        if parts.next().is_some() {
+            return Err(VaultError::MalformedPayload("unexpected trailing segments".into()));
+        }
+
+        let salt = decode_fixed::<SALT_LEN>(salt_b64, "salt")?;
+        let iv = decode_fixed::<IV_LEN>(iv_b64, "iv")?;
+        let tag_bytes = decode_fixed::<AUTH_TAG_LEN>(tag_b64, "auth_tag")?;
+        let mut buffer = Zeroizing::new(
+            BASE64
+                .decode(ct_b64)
+                .map_err(|err| VaultError::MalformedPayload(format!("ciphertext base64: {err}")))?,
+        );
+
+        let key = derive_system_key(&self.master_key, &salt)?;
+        let cipher = Aes256Gcm::new_from_slice(&*key).map_err(|_| VaultError::DecryptionFailed)?;
+        let nonce = Nonce::from(iv);
+        let tag = Tag::from(tag_bytes);
+
+        cipher
+            .decrypt_in_place_detached(&nonce, SYSTEM_JSON_AAD, &mut buffer, &tag)
+            .map_err(|_| VaultError::DecryptionFailed)?;
+
+        serde_json::from_slice(&buffer).map_err(|err| VaultError::MalformedPayload(format!("json: {err}")))
     }
 
     pub fn encrypt_for_user(
@@ -343,26 +452,17 @@ pub fn mask_api_key(key: &str) -> String {
 }
 
 fn resolve_master_key() -> Result<Vec<u8>, VaultError> {
-    if let Some(raw) = non_empty_env("VAULT_MASTER_KEY") {
-        return decode_master_key(&raw);
-    }
-
     if laravel::context::Context::current().is_some() {
         let config = laravel::config();
         let vault = config.section::<VaultConfig>();
         if let Some(raw) = vault.master_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             return decode_master_key(raw);
         }
-        if let Some(raw) = config.app.key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            return decode_master_key(raw);
-        }
-    }
-
-    if let Some(raw) = non_empty_env("APP_KEY") {
+    } else if let Some(raw) = non_empty_env("VAULT_MASTER_KEY") {
         return decode_master_key(&raw);
     }
 
-    if is_test_environment() {
+    if cfg!(test) && is_test_environment() {
         return Ok(TEST_FALLBACK_MASTER_KEY.to_vec());
     }
 
@@ -370,20 +470,20 @@ fn resolve_master_key() -> Result<Vec<u8>, VaultError> {
 }
 
 fn resolve_pbkdf2_iterations() -> Result<u32, VaultError> {
-    if let Some(raw) = non_empty_env("VAULT_PBKDF2_ITERATIONS") {
-        let parsed = raw.parse::<u32>().map_err(|_| VaultError::InvalidIterations)?;
-        if parsed == 0 {
-            return Err(VaultError::InvalidIterations);
-        }
-        return Ok(parsed);
-    }
-
     if laravel::context::Context::current().is_some() {
         let iterations = laravel::config().section::<VaultConfig>().pbkdf2_iterations;
         if iterations == 0 {
             return Err(VaultError::InvalidIterations);
         }
         return Ok(iterations);
+    }
+
+    if let Some(raw) = non_empty_env("VAULT_PBKDF2_ITERATIONS") {
+        let parsed = raw.parse::<u32>().map_err(|_| VaultError::InvalidIterations)?;
+        if parsed == 0 {
+            return Err(VaultError::InvalidIterations);
+        }
+        return Ok(parsed);
     }
 
     Ok(DEFAULT_PBKDF2_ITERATIONS)
@@ -437,6 +537,14 @@ fn generate_distinct_iv(existing: &[[u8; IV_LEN]]) -> Result<[u8; IV_LEN], Vault
         }
     }
     Err(VaultError::EncryptionFailed)
+}
+
+fn derive_system_key(master_key: &[u8], salt: &[u8; SALT_LEN]) -> Result<Zeroizing<[u8; DERIVED_KEY_LEN]>, VaultError> {
+    let hk = Hkdf::<Sha256>::new(Some(salt), master_key);
+    let mut key = Zeroizing::new([0u8; DERIVED_KEY_LEN]);
+    hk.expand(SYSTEM_JSON_INFO, &mut *key)
+        .map_err(|_| VaultError::EncryptionFailed)?;
+    Ok(key)
 }
 
 fn derive_field_key(
@@ -636,5 +744,55 @@ mod tests {
 
         assert_eq!(decrypted.api_key.expose_secret(), api_key.expose_secret());
         assert_eq!(decrypted.api_secret.expose_secret(), api_secret.expose_secret());
+    }
+
+    #[test]
+    fn short_or_missing_master_key_is_rejected() {
+        assert!(matches!(
+            CryptoVault::new(Vec::new(), 1_000),
+            Err(VaultError::MissingMasterKey)
+        ));
+        assert!(matches!(
+            CryptoVault::new(b"short".to_vec(), 1_000),
+            Err(VaultError::InvalidMasterKey(_))
+        ));
+        assert!(matches!(
+            CryptoVault::new(vec![b'a'; 31], 1_000),
+            Err(VaultError::InvalidMasterKey(_))
+        ));
+        assert!(CryptoVault::new(vec![b'a'; 32], 1_000).is_ok());
+    }
+
+    #[test]
+    fn system_json_roundtrip_seals_secrets_and_rejects_tampering() {
+        let vault = test_vault();
+        let payload = serde_json::json!({
+            "update_id": 12345,
+            "message": { "text": "my-secret-binance-api-key-999" }
+        });
+
+        let sealed = vault
+            .encrypt_system_json(&payload)
+            .expect("encrypt_system_json should succeed");
+        assert!(!sealed.contains("my-secret-binance-api-key-999"));
+        assert!(sealed.starts_with("v1:"));
+
+        let decrypted = vault
+            .decrypt_system_json(&sealed)
+            .expect("decrypt_system_json should succeed");
+        assert_eq!(decrypted, payload);
+
+        let mut parts: Vec<String> = sealed.split(':').map(str::to_owned).collect();
+        parts[0] = "v2".to_owned();
+        assert!(matches!(
+            vault.decrypt_system_json(&parts.join(":")),
+            Err(VaultError::MalformedPayload(_))
+        ));
+
+        let other_vault = CryptoVault::new(b"another-unit-test-master-key-32-bytes!".to_vec(), 1_000).unwrap();
+        assert!(matches!(
+            other_vault.decrypt_system_json(&sealed),
+            Err(VaultError::DecryptionFailed)
+        ));
     }
 }
