@@ -1,0 +1,2 @@
+# Synthetic Binance docs example listenKey replaced in follow-up commit 81692fe
+c2f4388104e699ebd728a777d159ebae638fb367:src/exchange/connectors/binance/stream.rs:generic-api-key:337
