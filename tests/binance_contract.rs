@@ -3,11 +3,12 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use app::exchange::connectors::binance::client::{BinanceClientConfig, sign_hmac_sha256};
+use app::exchange::connectors::binance::parser::BinanceResponseParser;
 use app::exchange::connectors::binance::validator::BinanceValidator;
 use app::exchange::{
-    BinanceConnector, ExchangeConnector, ExchangeCredentials, ExchangeError, MockConnector, MockFault,
-    MockStreamAdapter, NormalizedStreamEvent, OrderCategory, OrderSide, OrderStatus, OrderType, PlaceOrderRequest,
-    PositionSide, StreamAdapter, TimeInForce, UnifiedOrder, WorkingType,
+    BinanceConnector, ExchangeConnector, ExchangeCredentials, ExchangeError, IncomeHistoryRequest, IncomeType,
+    MockConnector, MockFault, MockStreamAdapter, NormalizedStreamEvent, OrderCategory, OrderSide, OrderStatus,
+    OrderType, PlaceOrderRequest, PositionSide, StreamAdapter, TimeInForce, UnifiedOrder, WorkingType,
 };
 use futures_util::StreamExt;
 use rust_decimal::Decimal;
@@ -852,4 +853,166 @@ async fn mock_connector_fault_injection_and_stream_adapter_algo_update() {
         }
         other => panic!("unexpected stream event: {other:?}"),
     }
+}
+
+#[test]
+fn binance_parser_parses_income_history_types_and_tran_ids() {
+    let payload = r#"[
+        {
+            "symbol": "btcusdt",
+            "incomeType": "REALIZED_PNL",
+            "income": "42.12500000",
+            "asset": "usdt",
+            "info": "123456",
+            "time": 1767300000000,
+            "tranId": 9689322392
+        },
+        {
+            "symbol": "ETHUSDT",
+            "incomeType": "COMMISSION",
+            "income": "-1.25000000",
+            "asset": "BNB",
+            "info": "123457",
+            "time": 1767300001000,
+            "tranId": "9689322393"
+        },
+        {
+            "symbol": "BTCUSDT",
+            "incomeType": "FUNDING_FEE",
+            "income": -0.75,
+            "asset": "USDT",
+            "info": "",
+            "time": 1767300002000,
+            "tranId": null
+        },
+        {
+            "symbol": "",
+            "incomeType": "TRANSFER",
+            "income": "500.00",
+            "asset": "USDT",
+            "info": "TRANSFER",
+            "time": 1767300003000,
+            "tranId": ""
+        },
+        {
+            "symbol": "",
+            "incomeType": "WELCOME_BONUS",
+            "income": "10.00",
+            "asset": "USDT",
+            "info": "promo",
+            "time": 1767300004000
+        },
+        {
+            "symbol": "SOLUSDT",
+            "incomeType": "INSURANCE_CLEAR",
+            "income": "-5.00",
+            "asset": "USDT",
+            "info": "liq",
+            "time": 1767300005000,
+            "tranId": 999
+        },
+        {
+            "symbol": "",
+            "incomeType": "INTERNAL_TRANSFER",
+            "income": "1.00",
+            "asset": "USDT",
+            "info": "internal",
+            "time": 1767300006000,
+            "tranId": "abc-1"
+        }
+    ]"#;
+
+    let records = BinanceResponseParser::parse_income_history(payload).expect("parse income history");
+    assert_eq!(records.len(), 7);
+
+    assert_eq!(records[0].symbol, "BTCUSDT");
+    assert_eq!(records[0].income_type, IncomeType::RealizedPnl);
+    assert_eq!(records[0].income, dec("42.125"));
+    assert_eq!(records[0].asset, "USDT");
+    assert_eq!(records[0].tran_id.as_deref(), Some("9689322392"));
+
+    assert_eq!(records[1].income_type, IncomeType::Commission);
+    assert_eq!(records[1].income, dec("-1.25"));
+    assert_eq!(records[1].asset, "BNB");
+    assert_eq!(records[1].tran_id.as_deref(), Some("9689322393"));
+
+    assert_eq!(records[2].income_type, IncomeType::FundingFee);
+    assert_eq!(records[2].income, dec("-0.75"));
+    assert_eq!(records[2].tran_id, None);
+
+    assert_eq!(records[3].symbol, "");
+    assert_eq!(records[3].income_type, IncomeType::Transfer);
+    assert_eq!(records[3].tran_id, None);
+
+    assert_eq!(records[4].income_type, IncomeType::WelcomeBonus);
+    assert_eq!(records[5].income_type, IncomeType::InsuranceClear);
+    assert_eq!(
+        records[6].income_type,
+        IncomeType::Other("INTERNAL_TRANSFER".to_owned())
+    );
+
+    let invalid = BinanceResponseParser::parse_income_history("{not-json");
+    assert!(matches!(invalid, Err(ExchangeError::UpstreamError(_))));
+
+    let bad_decimal = BinanceResponseParser::parse_income_history(
+        r#"[{"symbol":"BTCUSDT","incomeType":"REALIZED_PNL","income":"NaN","asset":"USDT","time":1767300000000}]"#,
+    );
+    assert!(matches!(bad_decimal, Err(ExchangeError::UpstreamError(_))));
+}
+
+#[tokio::test]
+async fn binance_connector_get_income_history_signs_request_and_clamps_limit() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/fapi/v1/income"))
+        .and(header("x-mbx-apikey", API_KEY))
+        .respond_with(|req: &Request| {
+            let query = parse_query_map(req);
+            assert_eq!(query.get("symbol").map(String::as_str), Some("BTCUSDT"));
+            assert_eq!(query.get("incomeType").map(String::as_str), Some("REALIZED_PNL"));
+            assert_eq!(query.get("startTime").map(String::as_str), Some("1767300000000"));
+            assert_eq!(query.get("endTime").map(String::as_str), Some("1767386400000"));
+            assert_eq!(query.get("limit").map(String::as_str), Some("1000"));
+            assert!(query.contains_key("timestamp"));
+            assert!(query.contains_key("signature"));
+
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "symbol": "BTCUSDT",
+                "incomeType": "REALIZED_PNL",
+                "income": "18.50",
+                "asset": "USDT",
+                "info": "101",
+                "time": 1767300500000_i64,
+                "tranId": 777111
+            }]))
+        })
+        .mount(&server)
+        .await;
+
+    let connector = test_connector(&server, false);
+    let records = connector
+        .get_income_history(IncomeHistoryRequest {
+            symbol: Some("btcusdt".to_owned()),
+            income_type: Some(IncomeType::RealizedPnl),
+            start_time_ms: Some(1_767_300_000_000),
+            end_time_ms: Some(1_767_386_400_000),
+            limit: Some(5000),
+        })
+        .await
+        .expect("get_income_history");
+
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].income, dec("18.50"));
+    assert_eq!(records[0].tran_id.as_deref(), Some("777111"));
+
+    let public_conn = BinanceConnector::new_public(
+        false,
+        BinanceClientConfig::with_urls(server.uri(), server.uri(), server.uri()),
+    )
+    .unwrap();
+    assert_eq!(
+        public_conn.get_income_history(IncomeHistoryRequest::default()).await,
+        Err(ExchangeError::AuthenticationFailed)
+    );
 }

@@ -2,6 +2,7 @@ pub mod alerts;
 pub mod candles;
 pub mod credentials;
 pub mod drawings;
+pub mod exchange_balance;
 pub mod health;
 pub mod instruments;
 pub mod internal;

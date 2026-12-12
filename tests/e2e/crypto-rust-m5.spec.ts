@@ -30,6 +30,8 @@ test.describe('CryptoRust M5 Full-Stack E2E & WCAG 2.2 AA Audit', () => {
         }
 
         // Verify Dashboard sections
+        await expect(page.getByRole('heading', { name: /Live Exchange Balance & PnL/i })).toBeVisible();
+        await expect(page.getByRole('link', { name: /Connect Exchange API/i })).toBeVisible();
         await expect(page.getByRole('heading', { name: /Portfolio Equity/i })).toBeVisible();
         await expect(page.getByRole('heading', { name: /Active Positions/i })).toBeVisible();
         await expect(page.getByText('Autopilot Worker', { exact: true })).toBeVisible();

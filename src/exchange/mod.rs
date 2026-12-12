@@ -12,8 +12,8 @@ pub use registry::ConnectorRegistry;
 pub use traits::{EventStream, ExchangeConnector, StreamAdapter};
 pub use types::{
     AccountBalanceDelta, AccountConfig, AccountPositionDelta, AccountSnapshot, CandleBar, CredentialVerification,
-    ExchangeCredentials, ExchangeProvider, FundingRatePoint, FundingRateRequest, KlinesRequest, LeverageBracket,
-    MarginType, MarkPriceQuote, NormalizedStreamEvent, OpenInterestPoint, OpenInterestRequest, OrderCategory,
-    OrderQuery, OrderSide, OrderStatus, OrderType, PlaceOrderRequest, PositionInfo, PositionSide, SymbolRules,
-    TimeInForce, UnifiedOrder, WorkingType,
+    ExchangeCredentials, ExchangeProvider, FundingRatePoint, FundingRateRequest, IncomeHistoryRequest, IncomeRecord,
+    IncomeType, KlinesRequest, LeverageBracket, MarginType, MarkPriceQuote, NormalizedStreamEvent, OpenInterestPoint,
+    OpenInterestRequest, OrderCategory, OrderQuery, OrderSide, OrderStatus, OrderType, PlaceOrderRequest, PositionInfo,
+    PositionSide, SymbolRules, TimeInForce, UnifiedOrder, WorkingType,
 };

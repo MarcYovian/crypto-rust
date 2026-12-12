@@ -1,4 +1,5 @@
 import { Head, Link, usePage } from '@inertiajs/react';
+import ExchangeBalancePanel from '@/components/dashboard/ExchangeBalancePanel';
 import {
     ActivityIcon,
     AlertTriangleIcon,
@@ -284,6 +285,9 @@ export default function DashboardIndex({
                         </article>
                     </div>
                 </section>
+
+                {/* Live Exchange Balance, Unrealized PnL & Realized PnL */}
+                <ExchangeBalancePanel exchangeAccounts={exchange_accounts} />
 
                 {/* Live Equity, 24h Risk Gauge & Worker Health */}
                 <section
