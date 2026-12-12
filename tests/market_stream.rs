@@ -530,9 +530,7 @@ async fn ticker_ws_frame_merges_mark_price_filters_active_and_publishes_to_redis
 async fn dynamic_subscribe_payload_and_notification_roundtrip(_app: Application) -> laravel::Result<()> {
     assert_eq!(STREAM_SUBSCRIBE_CHANNEL, "market:stream:subscribe");
 
-    let mut sub = redis::default_connection()?
-        .subscribe(STREAM_SUBSCRIBE_CHANNEL)
-        .await?;
+    let mut sub = redis::default_connection()?.subscribe(STREAM_SUBSCRIBE_CHANNEL).await?;
 
     notify_stream_subscribe(9876).await?;
 

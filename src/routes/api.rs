@@ -17,12 +17,10 @@ pub fn routes(route: &mut Router) {
     route.prefix("/v1").group(|route| {
         route.get("/health/live", health::live);
         route.get("/health/ready", health::ready);
-        route
-            .post("/webhooks/telegram", webhooks::telegram)
-            .middleware((
-                TelegramSecretMiddleware,
-                Throttle::per_minute(60).bucket("telegram-webhook"),
-            ));
+        route.post("/webhooks/telegram", webhooks::telegram).middleware((
+            TelegramSecretMiddleware,
+            Throttle::per_minute(60).bucket("telegram-webhook"),
+        ));
         route
             .post("/internal/stream-events", internal::stream_events)
             .middleware(InternalTokenMiddleware);

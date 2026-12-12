@@ -718,24 +718,24 @@ pub async fn reset_circuit_breaker(
     })
     .await;
 
-    if tx_result.is_ok() {
-        if let Err(err) = redis_risk::clear_circuit_breaker_data(exchange_account_id).await {
-            tracing::warn!(
-                exchange_account_id = %exchange_account_id,
-                error = %err,
-                "Failed to clear Redis circuit breaker data"
-            );
-        }
+    if tx_result.is_ok()
+        && let Err(err) = redis_risk::clear_circuit_breaker_data(exchange_account_id).await
+    {
+        tracing::warn!(
+            exchange_account_id = %exchange_account_id,
+            error = %err,
+            "Failed to clear Redis circuit breaker data"
+        );
     }
 
-    if let Some(token) = lock_token {
-        if let Err(err) = redis_risk::release_lock(&lock_key, &token).await {
-            tracing::warn!(
-                exchange_account_id = %exchange_account_id,
-                error = %err,
-                "Failed to release Redis reset lock"
-            );
-        }
+    if let Some(token) = lock_token
+        && let Err(err) = redis_risk::release_lock(&lock_key, &token).await
+    {
+        tracing::warn!(
+            exchange_account_id = %exchange_account_id,
+            error = %err,
+            "Failed to release Redis reset lock"
+        );
     }
 
     tx_result?;

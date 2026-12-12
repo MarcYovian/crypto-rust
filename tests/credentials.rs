@@ -649,9 +649,7 @@ async fn crypto_vault_fails_closed_when_master_key_missing_or_iterations_too_low
         ])
         .create();
 
-    let missing_res = missing_key_app
-        .scope(async || CryptoVault::from_env())
-        .await;
+    let missing_res = missing_key_app.scope(async || CryptoVault::from_env()).await;
     assert!(
         matches!(missing_res, Err(VaultError::MissingMasterKey)),
         "CryptoVault::from_env must fail closed without APP_KEY or test fallback, got: {missing_res:?}"
@@ -661,9 +659,7 @@ async fn crypto_vault_fails_closed_when_master_key_missing_or_iterations_too_low
         .with_env("VAULT_PBKDF2_ITERATIONS", "10000")
         .create();
 
-    let iter_res = low_iter_app
-        .scope(async || CryptoVault::from_env())
-        .await;
+    let iter_res = low_iter_app.scope(async || CryptoVault::from_env()).await;
     assert!(
         matches!(iter_res, Err(VaultError::InvalidIterations)),
         "CryptoVault::from_env must reject iterations below DEFAULT_PBKDF2_ITERATIONS outside #[cfg(test)], got: {iter_res:?}"

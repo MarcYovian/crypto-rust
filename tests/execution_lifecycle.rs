@@ -662,9 +662,7 @@ async fn emergency_close_trade_cancels_orders_exits_market_and_records_loss(app:
 }
 
 #[laravel::test]
-async fn max_concurrent_trades_blocks_approval_and_prevents_exchange_orders(
-    app: Application,
-) -> laravel::Result<()> {
+async fn max_concurrent_trades_blocks_approval_and_prevents_exchange_orders(app: Application) -> laravel::Result<()> {
     let setup = setup_pending_trade("MARKET", dec("1000"), "1000", "950", "1050", "1100", "1150").await?;
     let mut profile = UserTradingProfile::find_or_fail(setup.user.id).await?;
     update!(profile {

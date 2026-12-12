@@ -901,20 +901,7 @@ fn kline_row(
     close: &str,
     volume: &str,
 ) -> serde_json::Value {
-    json!([
-        open_ms,
-        open,
-        high,
-        low,
-        close,
-        volume,
-        close_ms,
-        "0",
-        1,
-        "0",
-        "0",
-        "0"
-    ])
+    json!([open_ms, open, high, low, close, volume, close_ms, "0", 1, "0", "0", "0"])
 }
 
 #[tokio::test]
@@ -953,9 +940,7 @@ async fn candles_endpoint_hydrates_1m_from_binance_rest_and_flips_streaming() ->
         let instrument = Instrument::factory().binance().create().await?;
         assert!(!instrument.is_streaming);
 
-        let mut sub = redis::default_connection()?
-            .subscribe(STREAM_SUBSCRIBE_CHANNEL)
-            .await?;
+        let mut sub = redis::default_connection()?.subscribe(STREAM_SUBSCRIBE_CHANNEL).await?;
 
         let to_ts = base_secs + 5 * 60;
         let url = format!(
@@ -1062,10 +1047,7 @@ async fn candles_endpoint_fast_paths_1d_hydration_without_1m_rows() -> laravel::
         let instrument = Instrument::factory().binance().streaming().create().await?;
 
         let res = app
-            .get(format!(
-                "/api/v1/candles?instrument_id={}&tf=1d&limit=3",
-                instrument.id
-            ))
+            .get(format!("/api/v1/candles?instrument_id={}&tf=1d&limit=3", instrument.id))
             .acting_as(&user)
             .await;
         res.assert_ok()
@@ -1316,10 +1298,7 @@ async fn instruments_all_lazy_syncs_from_binance_exchange_info_and_preserves_str
         assert!(btc_before.is_streaming);
 
         // First call with all=true & missing synced marker triggers 1 Binance exchangeInfo request.
-        let res = app
-            .get("/api/v1/instruments?all=true&q=WIF")
-            .acting_as(&user)
-            .await;
+        let res = app.get("/api/v1/instruments?all=true&q=WIF").acting_as(&user).await;
         res.assert_ok()
             .assert_json_path("success", true)
             .assert_json_path("data.instruments.0.ticker", "WIFUSDT")
@@ -1369,10 +1348,7 @@ async fn instruments_all_lazy_syncs_from_binance_exchange_info_and_preserves_str
         assert!(ttl > 0 && ttl <= 86_400, "unexpected synced marker ttl: {ttl}");
 
         // Second call hits Redis synced marker and triggers 0 additional mock calls.
-        let res2 = app
-            .get("/api/v1/instruments?all=true&q=WIF")
-            .acting_as(&user)
-            .await;
+        let res2 = app.get("/api/v1/instruments?all=true&q=WIF").acting_as(&user).await;
         res2.assert_ok()
             .assert_json_path("data.instruments.0.ticker", "WIFUSDT");
 
@@ -1468,10 +1444,7 @@ async fn instruments_all_lazy_syncs_from_binance_exchange_info_and_preserves_str
             let user = User::factory().create().await?;
 
             // Binance 500 must degrade gracefully to local DB without returning 500 to client.
-            let fallback_res = err_app
-                .get("/api/v1/instruments?all=true&q=BTC")
-                .acting_as(&user)
-                .await;
+            let fallback_res = err_app.get("/api/v1/instruments?all=true&q=BTC").acting_as(&user).await;
             fallback_res
                 .assert_ok()
                 .assert_json_path("success", true)
@@ -1561,10 +1534,7 @@ async fn instruments_all_lazy_syncs_from_binance_exchange_info_and_preserves_str
             clear_instrument_sync_redis_keys().await?;
             let user = User::factory().create().await?;
 
-            let res = chart_sync_app
-                .get("/chart?symbol=aptusdt")
-                .acting_as(&user)
-                .await;
+            let res = chart_sync_app.get("/chart?symbol=aptusdt").acting_as(&user).await;
             let apt = Instrument::query()
                 .filter(Instrument::ticker.eq("APTUSDT"))
                 .first_or_fail()

@@ -517,7 +517,7 @@ async fn show_positions(user: &User, chat_id: i64) -> laravel::Result<()> {
         let entry = row
             .executed_entry
             .as_ref()
-            .map(|value| to_rust_decimal_or_zero(value))
+            .map(to_rust_decimal_or_zero)
             .unwrap_or_else(|| to_rust_decimal_or_zero(&row.planned_entry));
         let status = human_status(&row.status);
         lines.push(format!(

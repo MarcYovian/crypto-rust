@@ -123,10 +123,10 @@ pub async fn clear_circuit_breaker_data(exchange_account_id: Uuid) -> laravel::R
 fn sum_loss_members(members: &[String]) -> Decimal {
     let mut total = Decimal::from(0);
     for member in members {
-        if let Some((_, amount_str)) = member.rsplit_once(':') {
-            if let Ok(amount) = amount_str.parse::<Decimal>() {
-                total += amount;
-            }
+        if let Some((_, amount_str)) = member.rsplit_once(':')
+            && let Ok(amount) = amount_str.parse::<Decimal>()
+        {
+            total += amount;
         }
     }
     total
