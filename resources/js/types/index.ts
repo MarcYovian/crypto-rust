@@ -533,3 +533,58 @@ export interface MarketDataIssueDto {
     resolved_at_ms: number | null;
     detected_at_ms: number;
 }
+
+export type PnlPeriod = '24h' | '7d' | '30d';
+
+export interface ExchangeBalanceAccountDto {
+    id: string;
+    exchange_code: string;
+    exchange_name: string | null;
+    label: string;
+    is_testnet: boolean;
+    is_default: boolean;
+}
+
+export interface ExchangeRealizedPnlDto {
+    gross_realized_pnl: string;
+    commission: string;
+    funding_fee: string;
+    net_realized_pnl: string;
+    trade_count: number;
+    truncated: boolean;
+    non_usdt_fee_assets: string[];
+}
+
+export interface ExchangePositionDto {
+    symbol: string;
+    position_side: string;
+    side_label: 'LONG' | 'SHORT' | (string & {});
+    position_amt: string;
+    entry_price: string;
+    mark_price: string;
+    break_even_price: string;
+    liquidation_price: string;
+    unrealized_pnl: string;
+    unrealized_roe_pct: string | null;
+    notional: string;
+    initial_margin: string;
+    isolated_margin: string;
+    margin_asset: string;
+    update_time_ms: number;
+}
+
+export interface ExchangeBalanceDataDto {
+    account: ExchangeBalanceAccountDto | null;
+    period: PnlPeriod;
+    currency: string;
+    wallet_balance: string;
+    available_balance: string;
+    total_margin_balance: string;
+    total_initial_margin: string;
+    total_maint_margin: string;
+    unrealized_pnl: string;
+    realized_pnl: ExchangeRealizedPnlDto;
+    positions: ExchangePositionDto[];
+    fetched_at: string;
+    cached: boolean;
+}

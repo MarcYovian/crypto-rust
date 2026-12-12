@@ -11,9 +11,9 @@ use crate::exchange::errors::ExchangeError;
 use crate::exchange::traits::{EventStream, ExchangeConnector, StreamAdapter};
 use crate::exchange::types::{
     AccountConfig, AccountSnapshot, CandleBar, CredentialVerification, ExchangeCredentials, ExchangeProvider,
-    FundingRatePoint, FundingRateRequest, KlinesRequest, LeverageBracket, MarginType, MarkPriceQuote,
-    NormalizedStreamEvent, OpenInterestPoint, OpenInterestRequest, OrderCategory, OrderQuery, OrderStatus, OrderType,
-    PlaceOrderRequest, PositionInfo, PositionSide, SymbolRules, UnifiedOrder,
+    FundingRatePoint, FundingRateRequest, IncomeHistoryRequest, IncomeRecord, KlinesRequest, LeverageBracket,
+    MarginType, MarkPriceQuote, NormalizedStreamEvent, OpenInterestPoint, OpenInterestRequest, OrderCategory,
+    OrderQuery, OrderStatus, OrderType, PlaceOrderRequest, PositionInfo, PositionSide, SymbolRules, UnifiedOrder,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +45,7 @@ pub struct MockState {
     pub klines: HashMap<String, Vec<CandleBar>>,
     pub funding_rates: HashMap<String, Vec<FundingRatePoint>>,
     pub open_interests: HashMap<String, Vec<OpenInterestPoint>>,
+    pub income_history: Vec<IncomeRecord>,
     pub active_listen_keys: Vec<String>,
     pub next_listen_key_seq: u64,
     pub faults: Vec<MockFault>,
@@ -136,6 +137,7 @@ impl Default for MockState {
             klines: HashMap::new(),
             funding_rates: HashMap::new(),
             open_interests: HashMap::new(),
+            income_history: Vec::new(),
             active_listen_keys: Vec::new(),
             next_listen_key_seq: 1,
             faults: Vec::new(),
@@ -249,6 +251,14 @@ impl MockConnector {
     pub fn push_open_interest(&self, symbol: &str, points: Vec<OpenInterestPoint>) {
         let sym = symbol.trim().to_ascii_uppercase();
         self.lock_state().open_interests.insert(sym, points);
+    }
+
+    pub fn set_income_history(&self, records: Vec<IncomeRecord>) {
+        self.lock_state().income_history = records;
+    }
+
+    pub fn push_income_record(&self, record: IncomeRecord) {
+        self.lock_state().income_history.push(record);
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, MockState> {
@@ -591,6 +601,37 @@ impl ExchangeConnector for MockConnector {
 
         let sym = req.symbol.trim().to_ascii_uppercase();
         Ok(state.open_interests.get(&sym).cloned().unwrap_or_default())
+    }
+
+    async fn get_income_history(&self, req: IncomeHistoryRequest) -> Result<Vec<IncomeRecord>, ExchangeError> {
+        let mut state = self.lock_state();
+        check_common_faults(&mut state)?;
+
+        let filter_symbol = req
+            .symbol
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_uppercase);
+        let limit = req.limit.unwrap_or(1000).clamp(1, 1000) as usize;
+
+        let mut records: Vec<IncomeRecord> = state
+            .income_history
+            .iter()
+            .filter(|r| {
+                filter_symbol
+                    .as_ref()
+                    .is_none_or(|sym| r.symbol.trim().eq_ignore_ascii_case(sym))
+            })
+            .filter(|r| req.income_type.as_ref().is_none_or(|t| r.income_type == *t))
+            .filter(|r| req.start_time_ms.is_none_or(|start| r.time_ms >= start))
+            .filter(|r| req.end_time_ms.is_none_or(|end| r.time_ms <= end))
+            .cloned()
+            .collect();
+
+        records.sort_by_key(|r| r.time_ms);
+        records.truncate(limit);
+        Ok(records)
     }
 
     async fn create_user_stream_key(&self) -> Result<String, ExchangeError> {

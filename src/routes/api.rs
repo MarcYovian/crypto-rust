@@ -6,8 +6,8 @@ use laravel::session::StartSession;
 use serde_json::json;
 
 use crate::http::handlers::api::{
-    alerts, candles, credentials, drawings, health, instruments, internal, layouts, market, risk, signals, trades,
-    users, watchlists, webhooks,
+    alerts, candles, credentials, drawings, exchange_balance, health, instruments, internal, layouts, market, risk,
+    signals, trades, users, watchlists, webhooks,
 };
 use crate::http::middleware::{InternalTokenMiddleware, TelegramSecretMiddleware};
 
@@ -49,6 +49,9 @@ pub fn routes(route: &mut Router) {
                     .middleware(Throttle::per_minute(5).bucket("api-credentials"));
                 route.post("/users/credentials/{id}/default", credentials::set_default);
                 route.delete("/users/credentials/{id}", credentials::destroy);
+                route
+                    .get("/exchanges/balance", exchange_balance::show)
+                    .middleware(Throttle::per_minute(30).bucket("api-exchange-balance"));
 
                 route.get("/risk/status", risk::status);
                 route.post("/risk/reset-circuit-breaker", risk::reset_circuit_breaker);

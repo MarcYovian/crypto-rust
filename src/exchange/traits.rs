@@ -6,8 +6,9 @@ use futures_util::Stream;
 use crate::exchange::errors::ExchangeError;
 use crate::exchange::types::{
     AccountConfig, AccountSnapshot, CandleBar, CredentialVerification, ExchangeProvider, FundingRatePoint,
-    FundingRateRequest, KlinesRequest, LeverageBracket, MarginType, MarkPriceQuote, NormalizedStreamEvent,
-    OpenInterestPoint, OpenInterestRequest, OrderQuery, PlaceOrderRequest, PositionInfo, SymbolRules, UnifiedOrder,
+    FundingRateRequest, IncomeHistoryRequest, IncomeRecord, KlinesRequest, LeverageBracket, MarginType, MarkPriceQuote,
+    NormalizedStreamEvent, OpenInterestPoint, OpenInterestRequest, OrderQuery, PlaceOrderRequest, PositionInfo,
+    SymbolRules, UnifiedOrder,
 };
 
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<NormalizedStreamEvent, ExchangeError>> + Send>>;
@@ -38,6 +39,7 @@ pub trait ExchangeConnector: Send + Sync {
     async fn get_klines(&self, req: KlinesRequest) -> Result<Vec<CandleBar>, ExchangeError>;
     async fn get_funding_rates(&self, req: FundingRateRequest) -> Result<Vec<FundingRatePoint>, ExchangeError>;
     async fn get_open_interest_hist(&self, req: OpenInterestRequest) -> Result<Vec<OpenInterestPoint>, ExchangeError>;
+    async fn get_income_history(&self, req: IncomeHistoryRequest) -> Result<Vec<IncomeRecord>, ExchangeError>;
 
     async fn create_user_stream_key(&self) -> Result<String, ExchangeError>;
     async fn keepalive_user_stream_key(&self, key: &str) -> Result<(), ExchangeError>;
