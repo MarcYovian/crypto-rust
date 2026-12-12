@@ -189,6 +189,7 @@ Seluruh tipe uang dan harga menggunakan `rust_decimal::Decimal`:
 - `UnifiedOrder`: Representasi tunggal yang menyatukan `exchange_order_id: Option<u64>`, `exchange_algo_id: Option<u64>`, `client_order_id: String`, `category: OrderCategory`, `order_type`, `status`, `price`, `trigger_price`, `activate_price`, `callback_rate`, `working_type`, `quantity`, `executed_quantity`, `avg_price`, `reduce_only`, `close_position`, dan `raw_payload: serde_json::Value`.
 - `AccountSnapshot`: `total_margin_balance`, `available_balance`, `wallet_balance`, `unrealized_pnl`, `can_trade`, `multi_assets_margin`.
 - `AccountConfig`: `dual_side_position: bool` (Hedge vs One-Way Mode), `multi_assets_margin: bool`, `fee_tier: i32`.
+- `IncomeRecord` & `IncomeType`: Record histori income bursa (`RealizedPnl`, `Commission`, `FundingFee`, `Transfer`, `WelcomeBonus`, `InsuranceClear`, `Other`) untuk kalkulasi Gross & Net Realized PnL.
 - `SymbolRules`: `symbol`, `tick_size`, `step_size`, `min_qty`, `max_qty`, `min_notional`, `price_precision`, `quantity_precision`, `max_leverage`, `leverage_brackets: Vec<LeverageBracket>`.
 - `NormalizedStreamEvent`:
   - `MarkPriceTick { symbol, mark_price, event_time_ms }`
@@ -208,6 +209,7 @@ pub trait ExchangeConnector: Send + Sync {
     async fn get_account_snapshot(&self) -> Result<AccountSnapshot, ExchangeError>;
     async fn get_account_config(&self) -> Result<AccountConfig, ExchangeError>;
     async fn get_positions(&self, symbol: Option<&str>) -> Result<Vec<PositionInfo>, ExchangeError>;
+    async fn get_income_history(&self, req: IncomeHistoryRequest) -> Result<Vec<IncomeRecord>, ExchangeError>;
 
     // Market & Filter Metadata
     async fn get_mark_price(&self, symbol: &str) -> Result<MarkPriceQuote, ExchangeError>;
@@ -329,6 +331,7 @@ Matriks berikut memastikan seluruh gap pada `crypto-bot-v2` terselesaikan secara
 | :--- | :--- | :--- |
 | **Account Balance & Margin** | Menggunakan `/fapi/v2/account` | Migrasi ke **`GET /fapi/v3/account`** (signed `USER_DATA`). |
 | **Position Risk & Exposure** | Menggunakan `/fapi/v2/positionRisk` | Migrasi ke **`GET /fapi/v3/positionRisk`** (signed `USER_DATA`). |
+| **Realized PnL & Income History** | Tidak tersedia; hanya melacak PnL trade lokal | Memanggil **`GET /fapi/v1/income`** (signed `USER_DATA`, weight 30, pagination hingga 5 halaman / 5.000 record dengan deduplikasi) di `src/actions/exchange_balance.rs` untuk menghitung Gross Realized PnL (`REALIZED_PNL`) dan Net Realized PnL (`REALIZED_PNL + COMMISSION + FUNDING_FEE`) beserta flagging fee non-USDT (mis. `BNB`). |
 | **Account Configuration** | Tidak ada; asumsi One-Way Mode | Memanggil **`GET /fapi/v1/accountConfig`** dan/atau `GET /fapi/v1/positionSide/dual` untuk membaca `dualSidePosition`, `multiAssetsMargin`, dan `feeTier`. |
 | **Ticker Price Fallback** | Hanya menggunakan `/fapi/v1/premiumIndex` | Memakai **`GET /fapi/v2/ticker/price`** untuk ticker harga terbaru sebagai pelengkap `/fapi/v1/premiumIndex` mark price. |
 | **Algo Conditional Orders** | `place_order` mengirim ke `/fapi/v1/algoOrder`, namun `activatePrice` tidak didukung & status tracking tercampur | Dukungan penuh **`POST /fapi/v1/algoOrder`** dengan `algoType=CONDITIONAL`, `triggerPrice`, `activatePrice`, `callbackRate`, `workingType`, `clientAlgoId`, serta pelacakan terpisah `order_category` + `exchange_algo_id` di tabel `orders`. |

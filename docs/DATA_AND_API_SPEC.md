@@ -1133,6 +1133,7 @@ Tabel dan continuous aggregates di bawah ini sudah aktif di migrasi untuk mengge
 | `candle_fetch:{id}:{tf}:{bucket}` | String (UUID token) | `15s` | Single-flight lock untuk deduplikasi on-demand hydration REST `/fapi/v1/klines` antar request paralel. |
 | `binance:fapi:weight_cooldown:{hash}` | String `"1"` | `60s` | Guard cooldown saat `x-mbx-used-weight-1m >= 1800` agar fetch on-demand tidak terkena rate-limit Binance. |
 | `instruments:binance_usdm:synced` / `:miss_sync` / `:sync_lock` | String / Lock | `24h` / `5m` / `15s` | Penanda lazy auto-sync `exchangeInfo`, cooldown pencarian kosong, dan single-flight lock sinkronisasi instrumen. |
+| `exchange_balance:{user_id}:{account_id}:{period}` | String (JSON `ExchangeBalanceDataDto`) | `15s` | Cache snapshot saldo USDT, unrealized PnL, gross/net realized PnL, dan posisi aktif untuk `GET /api/v1/exchanges/balance` (di-bypass saat `refresh=true`, fail-open bila Redis tidak tersedia). |
 
 ### 4.2 Keyspace Blueprint M2-M4 (`[TODO]`)
 
@@ -1193,6 +1194,7 @@ Setiap request HTTP diberi `trace_id` UUIDv4 (dari header `X-Request-Id`/`X-Trac
 | `[DONE]` | `POST /api/v1/users/telegram/link-token`, `DELETE /api/v1/users/telegram` | Session / Bearer | Generate token linking `tg:link:{token}` (TTL 600s) atau putuskan tautan `user_telegram_identities`. |
 | `[DONE]` | `GET /api/v1/users/audit-logs` | Session / Bearer | Query paginasi view `audit_logs` milik user terautentikasi. |
 | `[DONE]` | `GET/POST /api/v1/users/credentials`, `POST .../credentials/{id}/default`, `DELETE .../credentials/{id}` | Session / Bearer | Daftar `exchange_accounts` + `api_key_masked`, verifikasi `ExchangeConnector` (`MockConnector` sementara untuk testnet/mock), simpan AES-256-GCM per-field IV, set default account, dan key shredding saat delete. |
+| **Exchange Balance** `[DONE]` | `GET /api/v1/exchanges/balance` | Session / Bearer (Throttle `30/min`) | Live saldo USDT (`wallet_balance`, `available_balance`, `total_margin_balance`), `unrealized_pnl`, `realized_pnl` (**Gross** tanpa fee & **Net** termasuk `COMMISSION` + `FUNDING_FEE` untuk `?period=24h\|7d\|30d`), serta daftar `positions` aktif dari akun default/terpilih (`?exchange_account_id=`, `?refresh=true`). Cache Redis `15s`. |
 | **Risk** `[DONE]` | `GET /api/v1/risk/status` | Session / Bearer | Status risiko & rolling 24h loss per `exchange_account_id` aktif dari `daily_risk_ledgers` + Redis `user_losses:{exchange_account_id}`. |
 | `[DONE]` | `POST /api/v1/risk/reset-circuit-breaker` | Session / Bearer | Reset manual breaker per akun (`exchange_account_id`, `confirm`, `reason`), bersihkan `cb_lock:{exchange_account_id}`, pulihkan `NORMAL`. |
 | **Chart & Market Stream** `[DONE]` | `GET /api/v1/instruments` | Session | Daftar instrumen `instruments` (`?q=` pencarian ticker/nama case-insensitive; `?all=true` menyertakan non-streaming dan memicu lazy auto-sync Binance `exchangeInfo` via single-flight lock jika belum tersinkron). |
@@ -1213,6 +1215,9 @@ Melengkapi katalog error standar (`BAD_REQUEST`, `SIGNAL_PARSE_FAILED`, `PRICE_H
 - `409 POSITION_MODE_CONFLICT`: Binance `-4067` / `-4068` (mode posisi/CM-UM bentrok dengan posisi atau open order aktif).
 - `422 IMMEDIATE_TRIGGER_WOULD_EXECUTE`: Binance `-2021` (trigger price SL/TP akan langsung terpicu seketika).
 - `422 EXCHANGE_ALGO_REJECTED`: Binance `-5047` atau penolakan spesifik endpoint `/fapi/v1/algoOrder`.
+- `404 EXCHANGE_ACCOUNT_NOT_FOUND`: `exchange_account_id` tidak ditemukan, tidak aktif (`is_active = FALSE`), atau bukan milik user terautentikasi.
+- `422 INVALID_PERIOD` / `INVALID_ACCOUNT_ID`: Parameter `period` (selain `24h`, `7d`, `30d`) atau UUID `exchange_account_id` tidak valid.
+- `429 EXCHANGE_RATE_LIMITED` / `502 EXCHANGE_UPSTREAM_ERROR`: Rate limit atau gangguan upstream bursa saat fetch live balance/income.
 
 ### 5.4 Canonical API DTO Snippets
 
@@ -1314,6 +1319,56 @@ Melengkapi katalog error standar (`BAD_REQUEST`, `SIGNAL_PARSE_FAILED`, `PRICE_H
   "daily_loss_limit_pct": "5.00",
   "circuit_breaker_status": "NORMAL",
   "circuit_breaker_until": null
+}
+
+// 5. ExchangeBalanceDataDto (GET /api/v1/exchanges/balance?period=24h)
+{
+  "account": {
+    "id": "a9b1c2d3-4e5f-6789-abcd-ef0123456789",
+    "exchange_code": "BINANCE_FUTURES",
+    "exchange_name": "Binance USD-M Futures",
+    "label": "Mainnet Primary",
+    "is_testnet": false,
+    "is_default": true
+  },
+  "period": "24h",
+  "currency": "USDT",
+  "wallet_balance": "10000.00",
+  "available_balance": "9500.00",
+  "total_margin_balance": "10125.50",
+  "total_initial_margin": "500.00",
+  "total_maint_margin": "25.00",
+  "unrealized_pnl": "125.50",
+  "realized_pnl": {
+    "gross_realized_pnl": "210.00",
+    "commission": "-12.40",
+    "funding_fee": "-3.10",
+    "net_realized_pnl": "194.50",
+    "trade_count": 6,
+    "truncated": false,
+    "non_usdt_fee_assets": []
+  },
+  "positions": [
+    {
+      "symbol": "BTCUSDT",
+      "position_side": "BOTH",
+      "side_label": "LONG",
+      "position_amt": "0.100",
+      "entry_price": "90000.00",
+      "mark_price": "91255.00",
+      "break_even_price": "90045.00",
+      "liquidation_price": "81000.00",
+      "unrealized_pnl": "125.50",
+      "unrealized_roe_pct": "25.10",
+      "notional": "9125.50",
+      "initial_margin": "500.00",
+      "isolated_margin": "0.00",
+      "margin_asset": "USDT",
+      "update_time_ms": 1767300000000
+    }
+  ],
+  "fetched_at": "2026-12-12T09:00:00Z",
+  "cached": false
 }
 ```
 
