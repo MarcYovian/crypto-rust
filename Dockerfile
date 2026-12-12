@@ -3,7 +3,7 @@
 FROM node:22-slim AS node-runtime
 
 # ---- Development Target ----
-FROM rust:latest AS dev
+FROM rust:1.100-trixie AS dev
 
 COPY --from=node-runtime /usr/local/bin /usr/local/bin
 COPY --from=node-runtime /usr/local/lib/node_modules /usr/local/lib/node_modules
@@ -33,7 +33,7 @@ ENV CARGO_BUILD_JOBS=2
 RUN npm run build && cargo build --release
 
 # ---- Production Runtime Target ----
-# Matches rust:latest base OS (Debian 13 trixie) for glibc compatibility
+# Matches rust:1.100-trixie base OS (Debian 13 trixie) for glibc compatibility
 FROM debian:trixie-slim AS prod
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

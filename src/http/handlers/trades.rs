@@ -9,8 +9,10 @@ use crate::actions::execution::{self, ExecutionError};
 use crate::actions::lifecycle::{self, LifecycleError};
 use crate::actions::risk::RiskActionError;
 use crate::actions::trades;
+use crate::exchange::errors::sanitize_upstream_message;
 use crate::exchange::registry::ConnectorRegistry;
 use crate::models::User;
+use crate::services::position_sizer::PositionSizerError;
 
 #[laravel::query]
 pub struct TradesQuery {
@@ -92,7 +94,17 @@ fn execution_error_message(err: ExecutionError) -> laravel::Result<String> {
     match err {
         ExecutionError::Laravel(inner) | ExecutionError::Risk(RiskActionError::Laravel(inner)) => Err(inner),
         ExecutionError::Vault(_) => Ok("Failed decrypting exchange account credentials.".to_owned()),
-        other => Ok(other.to_string()),
+        ExecutionError::Exchange(ex) | ExecutionError::PositionSizer(PositionSizerError::Exchange(ex)) => {
+            Ok(ex.user_summary())
+        }
+        ExecutionError::BracketDeploymentFailed(msg) => Ok(format!(
+            "Bracket order deployment failed: {}",
+            sanitize_upstream_message(&msg)
+        )),
+        ExecutionError::InvalidInput(msg) => {
+            Ok(format!("Invalid execution input: {}", sanitize_upstream_message(&msg)))
+        }
+        other => Ok(sanitize_upstream_message(&other.to_string())),
     }
 }
 
@@ -100,6 +112,11 @@ fn lifecycle_error_message(err: LifecycleError) -> laravel::Result<String> {
     match err {
         LifecycleError::Laravel(inner) | LifecycleError::Risk(RiskActionError::Laravel(inner)) => Err(inner),
         LifecycleError::Execution(exec_err) => execution_error_message(exec_err),
-        other => Ok(other.to_string()),
+        LifecycleError::Exchange(ex) => Ok(ex.user_summary()),
+        LifecycleError::BracketDeploymentFailed(msg) => Ok(format!(
+            "Bracket order deployment failed: {}",
+            sanitize_upstream_message(&msg)
+        )),
+        other => Ok(sanitize_upstream_message(&other.to_string())),
     }
 }

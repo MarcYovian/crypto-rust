@@ -15,6 +15,7 @@ use crate::exchange::registry::ConnectorRegistry;
 use crate::exchange::traits::StreamAdapter;
 use crate::exchange::types::{ExchangeProvider, NormalizedStreamEvent};
 use crate::models::{Exchange, ExchangeAccount};
+use crate::services::crypto_vault::{mask_secret, redact_secret_in_text};
 
 const ACCOUNT_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25 * 60);
@@ -137,13 +138,23 @@ async fn run_account_stream(account_id: Uuid, shutdown: Shutdown, registry: Conn
         let mut stream = match adapter.connect_user_data_stream(&listen_key).await {
             Ok(stream) => stream,
             Err(err) => {
-                tracing::warn!(exchange_account_id = %account_id, error = %err, "Failed connecting user stream");
+                let safe_err = redact_secret_in_text(&err.to_string(), &listen_key);
+                tracing::warn!(
+                    exchange_account_id = %account_id,
+                    listen_key = %mask_secret(&listen_key),
+                    error = %safe_err,
+                    "Failed connecting user stream"
+                );
                 wait_or_shutdown(&shutdown, RETRY_INTERVAL).await;
                 continue;
             }
         };
 
-        tracing::info!(exchange_account_id = %account_id, "User data stream connected");
+        tracing::info!(
+            exchange_account_id = %account_id,
+            listen_key = %mask_secret(&listen_key),
+            "User data stream connected"
+        );
         let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -155,14 +166,24 @@ async fn run_account_stream(account_id: Uuid, shutdown: Shutdown, registry: Conn
                 }
                 _ = keepalive.tick() => {
                     if let Err(err) = connector.keepalive_user_stream_key(&listen_key).await {
-                        tracing::warn!(exchange_account_id = %account_id, error = %err, "User stream keepalive failed");
+                        let safe_err = redact_secret_in_text(&err.to_string(), &listen_key);
+                        tracing::warn!(
+                            exchange_account_id = %account_id,
+                            listen_key = %mask_secret(&listen_key),
+                            error = %safe_err,
+                            "User stream keepalive failed"
+                        );
                         break;
                     }
                 }
                 maybe_event = stream.next() => {
                     match maybe_event {
                         Some(Ok(NormalizedStreamEvent::StreamExpired)) => {
-                            tracing::warn!(exchange_account_id = %account_id, "Listen key expired; rotating");
+                            tracing::warn!(
+                                exchange_account_id = %account_id,
+                                listen_key = %mask_secret(&listen_key),
+                                "Listen key expired; rotating"
+                            );
                             break;
                         }
                         Some(Ok(event)) => {
@@ -171,7 +192,13 @@ async fn run_account_stream(account_id: Uuid, shutdown: Shutdown, registry: Conn
                             }
                         }
                         Some(Err(err)) => {
-                            tracing::warn!(exchange_account_id = %account_id, error = %err, "User stream error");
+                            let safe_err = redact_secret_in_text(&err.to_string(), &listen_key);
+                            tracing::warn!(
+                                exchange_account_id = %account_id,
+                                listen_key = %mask_secret(&listen_key),
+                                error = %safe_err,
+                                "User stream error"
+                            );
                             break;
                         }
                         None => break,

@@ -6,7 +6,7 @@ use crate::actions::execution::{self, ExecutionError};
 use crate::actions::lifecycle::{self, LifecycleError};
 use crate::actions::risk::RiskActionError;
 use crate::actions::trades;
-use crate::exchange::errors::ExchangeError;
+use crate::exchange::errors::{ExchangeError, sanitize_upstream_message};
 use crate::exchange::registry::ConnectorRegistry;
 use crate::http::envelope::{ApiErrorDetail, ApiResponse};
 use crate::http::middleware::TraceId;
@@ -126,7 +126,7 @@ pub(crate) fn map_execution_error(err: ExecutionError, trace_id: &str) -> larave
         })) => Ok(ApiResponse::error(
             StatusCode::CONFLICT,
             "POSITION_MODE_CONFLICT",
-            message,
+            sanitize_upstream_message(&message),
             vec![],
             trace_id,
         )),
@@ -148,7 +148,7 @@ pub(crate) fn map_execution_error(err: ExecutionError, trace_id: &str) -> larave
         | ExecutionError::Exchange(ExchangeError::InsufficientMargin { .. }) => Ok(ApiResponse::error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "INSUFFICIENT_MARGIN",
-            err.to_string(),
+            sanitize_upstream_message(&err.to_string()),
             vec![],
             trace_id,
         )),
@@ -158,28 +158,28 @@ pub(crate) fn map_execution_error(err: ExecutionError, trace_id: &str) -> larave
         | ExecutionError::Exchange(ExchangeError::FilterViolation { .. }) => Ok(ApiResponse::error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "EXCHANGE_FILTER_VIOLATION",
-            err.to_string(),
+            sanitize_upstream_message(&err.to_string()),
             vec![],
             trace_id,
         )),
         ExecutionError::Exchange(ExchangeError::ImmediateTriggerRejected { .. }) => Ok(ApiResponse::error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "IMMEDIATE_TRIGGER_WOULD_EXECUTE",
-            err.to_string(),
+            sanitize_upstream_message(&err.to_string()),
             vec![],
             trace_id,
         )),
         ExecutionError::Exchange(ExchangeError::AlgoOrderRejected { .. }) => Ok(ApiResponse::error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "EXCHANGE_ALGO_REJECTED",
-            err.to_string(),
+            sanitize_upstream_message(&err.to_string()),
             vec![],
             trace_id,
         )),
         ExecutionError::BracketDeploymentFailed(msg) => Ok(ApiResponse::error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "BRACKET_DEPLOYMENT_FAILED",
-            msg,
+            sanitize_upstream_message(&msg),
             vec![],
             trace_id,
         )),
@@ -253,7 +253,7 @@ pub(crate) fn map_lifecycle_error(err: LifecycleError, trace_id: &str) -> larave
         LifecycleError::BracketDeploymentFailed(msg) => Ok(ApiResponse::error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "BRACKET_DEPLOYMENT_FAILED",
-            msg,
+            sanitize_upstream_message(&msg),
             vec![],
             trace_id,
         )),
@@ -292,41 +292,42 @@ pub(crate) fn map_lifecycle_error(err: LifecycleError, trace_id: &str) -> larave
 }
 
 fn map_exchange_error(err: &ExchangeError, trace_id: &str) -> laravel::Result<Response> {
+    let message = err.user_summary();
     match err {
         ExchangeError::AuthenticationFailed
         | ExchangeError::WithdrawalPermissionForbidden
         | ExchangeError::TradingPermissionMissing => Ok(ApiResponse::error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "EXCHANGE_AUTHENTICATION_FAILED",
-            err.to_string(),
+            message,
             vec![],
             trace_id,
         )),
         ExchangeError::UnsupportedProvider(_) => Ok(ApiResponse::error(
             StatusCode::BAD_REQUEST,
             "EXCHANGE_PROVIDER_UNSUPPORTED",
-            err.to_string(),
+            message,
             vec![],
             trace_id,
         )),
         ExchangeError::SymbolNotFound(_) | ExchangeError::OrderNotFound => Ok(ApiResponse::error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "EXCHANGE_RESOURCE_NOT_FOUND",
-            err.to_string(),
+            message,
             vec![],
             trace_id,
         )),
         ExchangeError::RateLimited { .. } => Ok(ApiResponse::error(
             StatusCode::TOO_MANY_REQUESTS,
             "EXCHANGE_RATE_LIMITED",
-            err.to_string(),
+            message,
             vec![],
             trace_id,
         )),
         _ => Ok(ApiResponse::error(
             StatusCode::BAD_GATEWAY,
             "EXCHANGE_UPSTREAM_ERROR",
-            err.to_string(),
+            message,
             vec![],
             trace_id,
         )),

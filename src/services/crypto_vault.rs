@@ -433,15 +433,35 @@ impl CryptoVault {
 }
 
 #[must_use]
+pub fn mask_secret(value: &str) -> String {
+    let trimmed = value.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() > 8 {
+        let prefix: String = chars[..4].iter().collect();
+        let suffix: String = chars[chars.len() - 4..].iter().collect();
+        format!("{prefix}...{suffix}")
+    } else {
+        "<redacted>".to_owned()
+    }
+}
+
+#[must_use]
+pub fn redact_secret_in_text(text: &str, secret: &str) -> String {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return text.to_owned();
+    }
+    text.replace(trimmed, &mask_secret(trimmed))
+}
+
+#[must_use]
 pub fn mask_api_key(key: &str) -> String {
     let trimmed = key.trim();
     let chars: Vec<char> = trimmed.chars().collect();
     let len = chars.len();
 
     if len > 8 {
-        let prefix: String = chars[..4].iter().collect();
-        let suffix: String = chars[len - 4..].iter().collect();
-        format!("{prefix}...{suffix}")
+        mask_secret(trimmed)
     } else if len >= 4 {
         let prefix: String = chars[..2].iter().collect();
         let suffix: String = chars[len - 2..].iter().collect();
@@ -648,6 +668,19 @@ mod tests {
         assert_eq!(mask_api_key("xK9pAbCdEfGh8mQz"), "xK9p...8mQz");
         assert_eq!(mask_api_key("12345678"), "12...78");
         assert_eq!(mask_api_key("abc"), "****");
+    }
+
+    #[test]
+    fn mask_secret_and_redact_text_protect_listen_keys() {
+        let long_key = "pqia91ma19a5s61cv6a81va65sdf19v8a65a1a5s61cv6a81va65sdf19v8a65a1";
+        assert_eq!(mask_secret(long_key), "pqia...65a1");
+        assert_eq!(mask_secret("short123"), "<redacted>");
+        assert_eq!(mask_secret(""), "<redacted>");
+
+        let url = format!("wss://fstream.binance.com/ws/{long_key}");
+        let redacted = redact_secret_in_text(&url, long_key);
+        assert_eq!(redacted, "wss://fstream.binance.com/ws/pqia...65a1");
+        assert!(!redacted.contains(long_key));
     }
 
     #[test]
