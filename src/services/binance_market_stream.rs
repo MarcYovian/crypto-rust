@@ -1,6 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -13,10 +15,11 @@ use rand::Rng;
 use reqwest::StatusCode;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::config::services::Binance as BinanceServiceConfig;
 use crate::services::kline_aggregator::{CandleBar, ChartTimeframe, MultiTfAggregator};
 use crate::services::price_alert_evaluator::PriceAlertEvaluator;
 
@@ -26,12 +29,15 @@ const MAX_STREAMS_PER_SHARD: usize = 1024;
 pub const KLINES_PAGE_LIMIT: usize = 1500;
 const UPSERT_CHUNK_SIZE: usize = 500;
 const BACKFILL_CONCURRENCY: usize = 10;
-const RATE_LIMIT_WEIGHT_THRESHOLD: u32 = 1800;
+pub const RATE_LIMIT_WEIGHT_THRESHOLD: u32 = 1800;
 const REDIS_LIVE_TTL_SECS: u64 = 300;
 const WS_READ_WATCHDOG_SECS: u64 = 240;
 const WS_PROACTIVE_RECONNECT_SECS: u64 = 82_800;
 const BINANCE_TICKER_STREAM_URL: &str = "wss://fstream.binance.com/market/stream?streams=!ticker@arr/!markPrice@arr@1s";
 const ACTIVE_SYMBOL_REFRESH_SECS: u64 = 30;
+pub const STREAM_SUBSCRIBE_CHANNEL: &str = "market:stream:subscribe";
+const MAX_SUBSCRIBE_BATCH_SIZE: usize = 50;
+const SUBSCRIBE_FRAME_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveInstrument {
@@ -104,6 +110,13 @@ pub struct MarkPriceInfo {
     pub mark_price: Decimal,
     pub funding_rate: Decimal,
     pub next_funding_time: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WsSubscribeRequest {
+    pub method: &'static str,
+    pub params: Vec<String>,
+    pub id: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -224,7 +237,25 @@ pub async fn load_active_binance_instruments(instrument_ids: Option<&[i32]>) -> 
     Ok(instruments)
 }
 
+pub async fn notify_stream_subscribe(instrument_id: i32) -> laravel::Result<()> {
+    let _: usize = redis::default_connection()?
+        .publish(STREAM_SUBSCRIBE_CHANNEL, instrument_id.to_string())
+        .await?;
+    Ok(())
+}
+
 pub async fn backfill_missing_1m(instrument_ids: Option<&[i32]>) -> laravel::Result<HashMap<i32, Vec<CandleBar>>> {
+    backfill_1m_with_mode(instrument_ids, false).await
+}
+
+pub async fn backfill_recent_1m(instrument_ids: Option<&[i32]>) -> laravel::Result<HashMap<i32, Vec<CandleBar>>> {
+    backfill_1m_with_mode(instrument_ids, true).await
+}
+
+async fn backfill_1m_with_mode(
+    instrument_ids: Option<&[i32]>,
+    recent_only: bool,
+) -> laravel::Result<HashMap<i32, Vec<CandleBar>>> {
     let instruments = load_active_binance_instruments(instrument_ids).await?;
     if instruments.is_empty() {
         return Ok(HashMap::new());
@@ -232,12 +263,7 @@ pub async fn backfill_missing_1m(instrument_ids: Option<&[i32]>) -> laravel::Res
 
     let max_epochs = load_max_candle_epochs().await?;
     let now = laravel::now();
-
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(err_msg)?;
+    let client = build_http_client()?;
 
     let semaphore = Arc::new(Semaphore::new(BACKFILL_CONCURRENCY));
     let mut handles = Vec::with_capacity(instruments.len());
@@ -245,7 +271,12 @@ pub async fn backfill_missing_1m(instrument_ids: Option<&[i32]>) -> laravel::Res
     for inst in instruments {
         let client = client.clone();
         let semaphore = Arc::clone(&semaphore);
-        let start_ms = compute_backfill_start_ms(now.clone(), inst.onboard_date, max_epochs.get(&inst.id).copied());
+        let last_epoch = max_epochs.get(&inst.id).copied();
+        let start_ms = if recent_only {
+            compute_recent_backfill_start_ms(now.clone(), inst.onboard_date, last_epoch)
+        } else {
+            compute_backfill_start_ms(now.clone(), inst.onboard_date, last_epoch)
+        };
 
         handles.push(task::spawn(async move {
             let _permit = semaphore.acquire().await.map_err(err_msg)?;
@@ -278,6 +309,23 @@ pub fn compute_backfill_start_ms(
     match onboard_date {
         Some(onboard) => two_years_start_ms.max(onboard.as_millisecond()),
         None => two_years_start_ms,
+    }
+}
+
+pub fn compute_recent_backfill_start_ms(
+    now: ZonedDateTime,
+    onboard_date: Option<Timestamp>,
+    last_candle_epoch_secs: Option<i64>,
+) -> i64 {
+    let day_ago_ms = now.minus(24.hours()).timestamp().as_second().div_euclid(60) * 60 * 1_000;
+    let floor_ms = match onboard_date {
+        Some(onboard) => day_ago_ms.max(onboard.as_millisecond()),
+        None => day_ago_ms,
+    };
+
+    match last_candle_epoch_secs {
+        Some(max_sec) => ((max_sec + 60) * 1_000).max(floor_ms),
+        None => floor_ms,
     }
 }
 
@@ -364,20 +412,39 @@ pub async fn warmup_aggregators(instruments: &[ActiveInstrument]) -> laravel::Re
 }
 
 pub async fn run_market_stream(shutdown: Shutdown) -> laravel::Result<()> {
-    backfill_missing_1m(None).await?;
-
     let instruments = load_active_binance_instruments(None).await?;
     if instruments.is_empty() {
         tracing::warn!("No active streaming BINANCE_FUTURES instruments found at startup.");
     }
 
-    let shards = shard_instruments(&instruments, MAX_STREAMS_PER_SHARD);
-    let mut handles = Vec::with_capacity(shards.len() + 1);
+    let assigned_ids = Arc::new(StdMutex::new(
+        instruments.iter().map(|i| i.id).collect::<HashSet<i32>>(),
+    ));
+    let mut shards = shard_instruments(&instruments, MAX_STREAMS_PER_SHARD);
+    if shards.is_empty() {
+        shards.push(Vec::new());
+    }
+
+    let mut next_shard_idx = shards.len();
+    let tail_shard_idx = Arc::new(AtomicUsize::new(shards.len().saturating_sub(1)));
+    let (overflow_tx, mut overflow_rx) = mpsc::unbounded_channel::<Vec<ActiveInstrument>>();
+    let mut handles = Vec::with_capacity(shards.len() + 2);
 
     for (shard_idx, shard) in shards.into_iter().enumerate() {
         let shard_shutdown = shutdown.clone();
+        let shard_assigned = Arc::clone(&assigned_ids);
+        let shard_tail = Arc::clone(&tail_shard_idx);
+        let shard_overflow = overflow_tx.clone();
         handles.push(task::spawn(async move {
-            run_shard_loop(shard_idx, shard, shard_shutdown).await
+            run_shard_loop(
+                shard_idx,
+                shard,
+                shard_assigned,
+                shard_tail,
+                shard_overflow,
+                shard_shutdown,
+            )
+            .await
         }));
     }
 
@@ -387,8 +454,50 @@ pub async fn run_market_stream(shutdown: Shutdown) -> laravel::Result<()> {
         run_ticker_stream_loop(initial_symbols, ticker_shutdown).await
     }));
 
-    shutdown.wait().await;
+    let backfill_shutdown = shutdown.clone();
+    handles.push(task::spawn(async move {
+        task::select! {
+            _ = backfill_shutdown.wait() => Ok(()),
+            res = run_startup_micro_backfill() => res,
+        }
+    }));
 
+    loop {
+        task::select! {
+            _ = shutdown.wait() => break,
+            maybe_overflow = overflow_rx.recv() => {
+                let Some(overflow) = maybe_overflow else { break; };
+                let overflow_chunks = shard_instruments(&overflow, MAX_STREAMS_PER_SHARD);
+                if overflow_chunks.is_empty() {
+                    continue;
+                }
+                let final_tail_idx = next_shard_idx + overflow_chunks.len() - 1;
+                tail_shard_idx.store(final_tail_idx, Ordering::Release);
+
+                for chunk in overflow_chunks {
+                    let shard_idx = next_shard_idx;
+                    next_shard_idx += 1;
+                    let shard_shutdown = shutdown.clone();
+                    let shard_assigned = Arc::clone(&assigned_ids);
+                    let shard_tail = Arc::clone(&tail_shard_idx);
+                    let shard_overflow = overflow_tx.clone();
+                    handles.push(task::spawn(async move {
+                        run_shard_loop(
+                            shard_idx,
+                            chunk,
+                            shard_assigned,
+                            shard_tail,
+                            shard_overflow,
+                            shard_shutdown,
+                        )
+                        .await
+                    }));
+                }
+            }
+        }
+    }
+
+    drop(overflow_tx);
     for handle in handles {
         handle.await.map_err(err_msg)??;
     }
@@ -396,11 +505,69 @@ pub async fn run_market_stream(shutdown: Shutdown) -> laravel::Result<()> {
     Ok(())
 }
 
+async fn run_startup_micro_backfill() -> laravel::Result<()> {
+    match backfill_recent_1m(None).await {
+        Ok(fetched) => {
+            let updated_ids: Vec<i32> = fetched
+                .into_iter()
+                .filter_map(|(id, bars)| (!bars.is_empty()).then_some(id))
+                .collect();
+            if updated_ids.is_empty() {
+                return Ok(());
+            }
+
+            let updated_instruments = load_active_binance_instruments(Some(&updated_ids)).await?;
+            if updated_instruments.is_empty() {
+                return Ok(());
+            }
+
+            let mut aggregators = warmup_aggregators(&updated_instruments).await?;
+            for inst in &updated_instruments {
+                overlay_live_redis_bar(inst, &mut aggregators).await;
+            }
+            seed_aggregators_to_redis(&updated_instruments, &aggregators).await?;
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "Non-blocking startup 24h micro-backfill failed");
+        }
+    }
+
+    Ok(())
+}
+
+async fn overlay_live_redis_bar(inst: &ActiveInstrument, aggregators: &mut HashMap<i32, MultiTfAggregator>) {
+    let key = format!("live:{}:1m", inst.ticker);
+    let Ok(Some(payload)) = redis::get(&key).await else {
+        return;
+    };
+    let Ok(live) = serde_json::from_str::<RedisCandlePayload>(&payload) else {
+        return;
+    };
+    let live_bar = CandleBar {
+        time: live.time,
+        open: live.open,
+        high: live.high,
+        low: live.low,
+        close: live.close,
+        volume: live.volume,
+        is_closed: live.is_closed,
+    };
+
+    if let Some(agg) = aggregators.get_mut(&inst.id) {
+        let warmed_time = agg.current_bar(ChartTimeframe::M1).map(|b| b.time).unwrap_or(i64::MIN);
+        if live_bar.time > warmed_time || (!live_bar.is_closed && live_bar.time == warmed_time) {
+            agg.update(live_bar);
+        }
+    }
+}
+
 async fn run_ticker_stream_loop(mut active_symbols: HashSet<String>, shutdown: Shutdown) -> laravel::Result<()> {
     let mut mark_prices: HashMap<String, MarkPriceInfo> = HashMap::new();
     let mut alert_evaluator = PriceAlertEvaluator::new().await?;
     let alert_reload_notify = Arc::new(tokio::sync::Notify::new());
     PriceAlertEvaluator::spawn_reload_listener(Arc::clone(&alert_reload_notify), shutdown.clone());
+    let (subscribe_tx, mut subscribe_rx) = mpsc::unbounded_channel::<i32>();
+    spawn_stream_subscribe_listener(subscribe_tx, shutdown.clone());
     let mut backoff_secs = 1_u64;
     let mut refresh_interval = tokio::time::interval(Duration::from_secs(ACTIVE_SYMBOL_REFRESH_SECS));
     refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -436,6 +603,18 @@ async fn run_ticker_stream_loop(mut active_symbols: HashSet<String>, shutdown: S
                             tracing::warn!("Ticker WebSocket read watchdog timeout (4m); reconnecting");
                             let _ = write.send(Message::Close(None)).await;
                             break;
+                        }
+                        Some(instrument_id) = subscribe_rx.recv() => {
+                            match load_active_binance_instruments(Some(&[instrument_id])).await {
+                                Ok(loaded) => {
+                                    for inst in loaded {
+                                        active_symbols.insert(inst.ticker.to_ascii_uppercase());
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(instrument_id, error = %err, "Failed loading dynamically subscribed ticker symbol");
+                                }
+                            }
                         }
                         _ = refresh_interval.tick() => {
                             match load_active_binance_instruments(None).await {
@@ -668,19 +847,273 @@ pub async fn handle_ticker_ws_text_frame_with_snapshots(
     Ok(snapshots)
 }
 
-async fn run_shard_loop(shard_idx: usize, shard: Vec<ActiveInstrument>, shutdown: Shutdown) -> laravel::Result<()> {
-    let mut aggregators = warmup_aggregators(&shard).await?;
-    let instrument_by_ticker: HashMap<String, i32> =
-        shard.iter().map(|i| (i.ticker.to_ascii_uppercase(), i.id)).collect();
-    let shard_ids: Vec<i32> = shard.iter().map(|i| i.id).collect();
-    let url = build_combined_stream_url(&shard);
+struct ShardAdmitCtx<'a> {
+    shard: &'a mut Vec<ActiveInstrument>,
+    shard_ids: &'a mut Vec<i32>,
+    instrument_by_ticker: &'a mut HashMap<String, i32>,
+    aggregators: &'a mut HashMap<i32, MultiTfAggregator>,
+    assigned_ids: &'a StdMutex<HashSet<i32>>,
+    overflow_tx: &'a mpsc::UnboundedSender<Vec<ActiveInstrument>>,
+    backfill_done_tx: &'a mpsc::UnboundedSender<(ActiveInstrument, Vec<CandleBar>)>,
+    pending_subscribe_tickers: &'a mut VecDeque<String>,
+    queued_subscribe_tickers: &'a mut HashSet<String>,
+    http_client: &'a reqwest::Client,
+}
 
+async fn admit_new_instruments(
+    candidates: Vec<ActiveInstrument>,
+    queue_ws_subscribe: bool,
+    ctx: ShardAdmitCtx<'_>,
+) {
+    if candidates.is_empty() {
+        return;
+    }
+
+    let mut accepted = Vec::new();
+    let mut overflow = Vec::new();
+    {
+        let mut assigned = ctx.assigned_ids.lock().unwrap_or_else(|e| e.into_inner());
+        let remaining_capacity = MAX_STREAMS_PER_SHARD.saturating_sub(ctx.shard.len());
+
+        for inst in candidates {
+            if !assigned.insert(inst.id) {
+                continue;
+            }
+            if accepted.len() < remaining_capacity {
+                accepted.push(inst);
+            } else {
+                overflow.push(inst);
+            }
+        }
+    }
+
+    if !overflow.is_empty() {
+        let _ = ctx.overflow_tx.send(overflow);
+    }
+
+    if accepted.is_empty() {
+        return;
+    }
+
+    if let Ok(warmed) = warmup_aggregators(&accepted).await {
+        for (inst_id, agg) in warmed {
+            ctx.aggregators.insert(inst_id, agg);
+        }
+    }
+
+    let max_epochs = load_max_candle_epochs().await.unwrap_or_default();
+    let now = laravel::now();
+
+    for inst in accepted {
+        ctx.instrument_by_ticker.insert(inst.ticker.to_ascii_uppercase(), inst.id);
+        ctx.shard_ids.push(inst.id);
+        ctx.aggregators.entry(inst.id).or_default();
+
+        if queue_ws_subscribe {
+            let upper = inst.ticker.to_ascii_uppercase();
+            if ctx.queued_subscribe_tickers.insert(upper.clone()) {
+                ctx.pending_subscribe_tickers.push_back(upper);
+            }
+        }
+
+        let client = ctx.http_client.clone();
+        let done_tx = ctx.backfill_done_tx.clone();
+        let start_ms = compute_recent_backfill_start_ms(now.clone(), inst.onboard_date, max_epochs.get(&inst.id).copied());
+        let bg_inst = inst.clone();
+        ctx.shard.push(inst);
+
+        task::spawn(async move {
+            match fetch_and_upsert_instrument_klines(&client, &bg_inst, start_ms).await {
+                Ok(bars) => {
+                    let _ = done_tx.send((bg_inst, bars));
+                }
+                Err(err) => {
+                    tracing::warn!(ticker = %bg_inst.ticker, error = %err, "Dynamic instrument micro-backfill failed");
+                }
+            }
+        });
+    }
+}
+
+async fn refresh_instrument_after_backfill(
+    inst: &ActiveInstrument,
+    aggregators: &mut HashMap<i32, MultiTfAggregator>,
+) {
+    match warmup_aggregators(std::slice::from_ref(inst)).await {
+        Ok(mut warmed) => {
+            if let Some(mut fresh_agg) = warmed.remove(&inst.id) {
+                if let Some(existing_agg) = aggregators.get(&inst.id)
+                    && let Some(live_1m) = existing_agg.current_bar(ChartTimeframe::M1).copied()
+                {
+                    let warmed_1m_time = fresh_agg
+                        .current_bar(ChartTimeframe::M1)
+                        .map(|b| b.time)
+                        .unwrap_or(i64::MIN);
+                    if live_1m.time > warmed_1m_time || (!live_1m.is_closed && live_1m.time == warmed_1m_time) {
+                        fresh_agg.update(live_1m);
+                    }
+                }
+                aggregators.insert(inst.id, fresh_agg);
+                if let Err(err) = seed_aggregators_to_redis(std::slice::from_ref(inst), aggregators).await {
+                    tracing::warn!(ticker = %inst.ticker, error = %err, "Failed seeding Redis after dynamic backfill");
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(ticker = %inst.ticker, error = %err, "Failed warming up aggregator after dynamic backfill");
+        }
+    }
+}
+
+fn spawn_stream_subscribe_listener(tx: mpsc::UnboundedSender<i32>, shutdown: Shutdown) {
+    task::spawn(async move {
+        let mut backoff_secs = 1_u64;
+
+        while !shutdown.is_requested() {
+            let subscription = match redis::default_connection() {
+                Ok(connection) => match connection.subscribe(STREAM_SUBSCRIBE_CHANNEL).await {
+                    Ok(subscription) => {
+                        backoff_secs = 1;
+                        Some(subscription)
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Failed subscribing to market stream subscribe channel");
+                        None
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed opening Redis connection for stream subscribe listener");
+                    None
+                }
+            };
+
+            let Some(mut subscription) = subscription else {
+                task::select! {
+                    _ = shutdown.wait() => return,
+                    _ = task::sleep(Duration::from_secs(backoff_secs)) => {}
+                }
+                backoff_secs = (backoff_secs * 2).min(60);
+                continue;
+            };
+
+            loop {
+                task::select! {
+                    _ = shutdown.wait() => return,
+                    message = subscription.next() => match message {
+                        Some(msg) => {
+                            if let Ok(id) = msg.text().trim().parse::<i32>()
+                                && tx.send(id).is_err()
+                            {
+                                return;
+                            }
+                        }
+                        None => break,
+                    },
+                }
+            }
+
+            if shutdown.is_requested() {
+                return;
+            }
+
+            tracing::warn!("Market stream subscribe listener ended; reconnecting");
+            task::select! {
+                _ = shutdown.wait() => return,
+                _ = task::sleep(Duration::from_secs(backoff_secs)) => {}
+            }
+            backoff_secs = (backoff_secs * 2).min(60);
+        }
+    });
+}
+
+async fn run_shard_loop(
+    shard_idx: usize,
+    mut shard: Vec<ActiveInstrument>,
+    assigned_ids: Arc<StdMutex<HashSet<i32>>>,
+    tail_shard_idx: Arc<AtomicUsize>,
+    overflow_tx: mpsc::UnboundedSender<Vec<ActiveInstrument>>,
+    shutdown: Shutdown,
+) -> laravel::Result<()> {
+    let mut aggregators = warmup_aggregators(&shard).await?;
+    let mut instrument_by_ticker: HashMap<String, i32> =
+        shard.iter().map(|i| (i.ticker.to_ascii_uppercase(), i.id)).collect();
+    let mut shard_ids: Vec<i32> = shard.iter().map(|i| i.id).collect();
+    let http_client = build_http_client()?;
+
+    let (subscribe_tx, mut subscribe_rx) = mpsc::unbounded_channel::<i32>();
+    if shard_idx == tail_shard_idx.load(Ordering::Acquire) {
+        spawn_stream_subscribe_listener(subscribe_tx, shutdown.clone());
+    }
+    let (backfill_done_tx, mut backfill_done_rx) = mpsc::unbounded_channel::<(ActiveInstrument, Vec<CandleBar>)>();
+    let mut refresh_interval = tokio::time::interval(Duration::from_secs(ACTIVE_SYMBOL_REFRESH_SECS));
+    refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut pending_subscribe_tickers: VecDeque<String> = VecDeque::new();
+    let mut queued_subscribe_tickers: HashSet<String> = HashSet::new();
+    let mut subscribe_seq_id = 1_u64;
     let mut backoff_secs = 1_u64;
     let mut needs_reconnect_backfill = false;
 
     while !shutdown.is_requested() {
+        while shard.is_empty() && !shutdown.is_requested() {
+            task::select! {
+                _ = shutdown.wait() => return Ok(()),
+                Some(instrument_id) = subscribe_rx.recv(), if shard_idx == tail_shard_idx.load(Ordering::Acquire) => {
+                    if let Ok(candidates) = load_active_binance_instruments(Some(&[instrument_id])).await {
+                        admit_new_instruments(
+                            candidates,
+                            false,
+                            ShardAdmitCtx {
+                                shard: &mut shard,
+                                shard_ids: &mut shard_ids,
+                                instrument_by_ticker: &mut instrument_by_ticker,
+                                aggregators: &mut aggregators,
+                                assigned_ids: &assigned_ids,
+                                overflow_tx: &overflow_tx,
+                                backfill_done_tx: &backfill_done_tx,
+                                pending_subscribe_tickers: &mut pending_subscribe_tickers,
+                                queued_subscribe_tickers: &mut queued_subscribe_tickers,
+                                http_client: &http_client,
+                            },
+                        )
+                        .await;
+                    }
+                }
+                _ = refresh_interval.tick(), if shard_idx == tail_shard_idx.load(Ordering::Acquire) => {
+                    if let Ok(candidates) = load_active_binance_instruments(None).await {
+                        admit_new_instruments(
+                            candidates,
+                            false,
+                            ShardAdmitCtx {
+                                shard: &mut shard,
+                                shard_ids: &mut shard_ids,
+                                instrument_by_ticker: &mut instrument_by_ticker,
+                                aggregators: &mut aggregators,
+                                assigned_ids: &assigned_ids,
+                                overflow_tx: &overflow_tx,
+                                backfill_done_tx: &backfill_done_tx,
+                                pending_subscribe_tickers: &mut pending_subscribe_tickers,
+                                queued_subscribe_tickers: &mut queued_subscribe_tickers,
+                                http_client: &http_client,
+                            },
+                        )
+                        .await;
+                    }
+                }
+                Some((inst, bars)) = backfill_done_rx.recv() => {
+                    if !bars.is_empty() {
+                        refresh_instrument_after_backfill(&inst, &mut aggregators).await;
+                    }
+                }
+            }
+        }
+
+        if shutdown.is_requested() || shard.is_empty() {
+            break;
+        }
+
         if needs_reconnect_backfill {
-            match backfill_missing_1m(Some(&shard_ids)).await {
+            match backfill_recent_1m(Some(&shard_ids)).await {
                 Ok(fetched) => {
                     for (inst_id, bars) in fetched {
                         if let Some(agg) = aggregators.get_mut(&inst_id) {
@@ -694,11 +1127,15 @@ async fn run_shard_loop(shard_idx: usize, shard: Vec<ActiveInstrument>, shutdown
                     }
                 }
                 Err(err) => {
-                    tracing::warn!(shard = shard_idx, error = %err, "Reconnect backfill failed");
+                    tracing::warn!(shard = shard_idx, error = %err, "Reconnect micro-backfill failed");
                 }
             }
         }
         needs_reconnect_backfill = true;
+
+        pending_subscribe_tickers.clear();
+        queued_subscribe_tickers.clear();
+        let url = build_combined_stream_url(&shard);
 
         match connect_async(&url).await {
             Ok((ws_stream, _)) => {
@@ -712,6 +1149,7 @@ async fn run_shard_loop(shard_idx: usize, shard: Vec<ActiveInstrument>, shutdown
                 let (mut write, mut read) = ws_stream.split();
                 let reconnect_deadline = tokio::time::Instant::now() + Duration::from_secs(WS_PROACTIVE_RECONNECT_SECS);
                 let watchdog = tokio::time::sleep(Duration::from_secs(WS_READ_WATCHDOG_SECS));
+                let mut next_subscribe_at = tokio::time::Instant::now();
                 tokio::pin!(watchdog);
 
                 loop {
@@ -729,6 +1167,82 @@ async fn run_shard_loop(shard_idx: usize, shard: Vec<ActiveInstrument>, shutdown
                             tracing::warn!(shard = shard_idx, "WebSocket read watchdog timeout (4m); reconnecting");
                             let _ = write.send(Message::Close(None)).await;
                             break;
+                        }
+                        Some(instrument_id) = subscribe_rx.recv(), if shard_idx == tail_shard_idx.load(Ordering::Acquire) => {
+                            match load_active_binance_instruments(Some(&[instrument_id])).await {
+                                Ok(candidates) => {
+                                    admit_new_instruments(
+                                        candidates,
+                                        true,
+                                        ShardAdmitCtx {
+                                            shard: &mut shard,
+                                            shard_ids: &mut shard_ids,
+                                            instrument_by_ticker: &mut instrument_by_ticker,
+                                            aggregators: &mut aggregators,
+                                            assigned_ids: &assigned_ids,
+                                            overflow_tx: &overflow_tx,
+                                            backfill_done_tx: &backfill_done_tx,
+                                            pending_subscribe_tickers: &mut pending_subscribe_tickers,
+                                            queued_subscribe_tickers: &mut queued_subscribe_tickers,
+                                            http_client: &http_client,
+                                        },
+                                    )
+                                    .await;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(shard = shard_idx, instrument_id, error = %err, "Failed loading dynamic subscribe instrument");
+                                }
+                            }
+                        }
+                        _ = refresh_interval.tick(), if shard_idx == tail_shard_idx.load(Ordering::Acquire) => {
+                            match load_active_binance_instruments(None).await {
+                                Ok(candidates) => {
+                                    admit_new_instruments(
+                                        candidates,
+                                        true,
+                                        ShardAdmitCtx {
+                                            shard: &mut shard,
+                                            shard_ids: &mut shard_ids,
+                                            instrument_by_ticker: &mut instrument_by_ticker,
+                                            aggregators: &mut aggregators,
+                                            assigned_ids: &assigned_ids,
+                                            overflow_tx: &overflow_tx,
+                                            backfill_done_tx: &backfill_done_tx,
+                                            pending_subscribe_tickers: &mut pending_subscribe_tickers,
+                                            queued_subscribe_tickers: &mut queued_subscribe_tickers,
+                                            http_client: &http_client,
+                                        },
+                                    )
+                                    .await;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(shard = shard_idx, error = %err, "Failed refreshing active kline instruments");
+                                }
+                            }
+                        }
+                        Some((inst, bars)) = backfill_done_rx.recv() => {
+                            if !bars.is_empty() {
+                                refresh_instrument_after_backfill(&inst, &mut aggregators).await;
+                            }
+                        }
+                        _ = tokio::time::sleep_until(next_subscribe_at), if !pending_subscribe_tickers.is_empty() => {
+                            let mut batch = Vec::with_capacity(MAX_SUBSCRIBE_BATCH_SIZE);
+                            while batch.len() < MAX_SUBSCRIBE_BATCH_SIZE {
+                                let Some(ticker) = pending_subscribe_tickers.pop_front() else {
+                                    break;
+                                };
+                                queued_subscribe_tickers.remove(&ticker);
+                                batch.push(ticker);
+                            }
+                            if let Some(frame) = build_kline_subscribe_frame(&batch, subscribe_seq_id) {
+                                subscribe_seq_id += 1;
+                                next_subscribe_at = tokio::time::Instant::now() + SUBSCRIBE_FRAME_INTERVAL;
+                                if let Err(err) = write.send(Message::Text(frame.into())).await {
+                                    tracing::warn!(shard = shard_idx, error = %err, "Failed sending dynamic WSS SUBSCRIBE frame");
+                                    break;
+                                }
+                                tracing::info!(shard = shard_idx, streams = batch.len(), "Sent dynamic Binance WSS SUBSCRIBE frame");
+                            }
                         }
                         maybe_msg = read.next() => {
                             watchdog.as_mut().reset(
@@ -935,27 +1449,135 @@ async fn fetch_and_upsert_instrument_klines(
     Ok(all_closed)
 }
 
+pub(crate) fn build_http_client() -> laravel::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(err_msg)
+}
+
+fn is_test_environment() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    if std::env::var("APP_ENV")
+        .map(|val| val.eq_ignore_ascii_case("testing"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    laravel::context::Context::current().is_some()
+        && matches!(laravel::config().app.env, laravel::config::app::Environment::Testing)
+}
+
+fn configured_fapi_base_url() -> Option<String> {
+    if laravel::context::Context::current().is_some() {
+        return laravel::config()
+            .section::<BinanceServiceConfig>()
+            .fapi_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(|url| url.trim_end_matches('/').to_owned());
+    }
+
+    std::env::var("BINANCE_FAPI_URL")
+        .ok()
+        .map(|url| url.trim().trim_end_matches('/').to_owned())
+        .filter(|url| !url.is_empty())
+}
+
+pub(crate) fn binance_fapi_klines_url_for_hydration() -> Option<String> {
+    match configured_fapi_base_url() {
+        Some(base) => Some(format!("{base}/fapi/v1/klines")),
+        None if is_test_environment() => None,
+        None => Some(BINANCE_FAPI_KLINES_URL.to_owned()),
+    }
+}
+
+pub(crate) fn resolve_binance_fapi_klines_url() -> String {
+    configured_fapi_base_url()
+        .map(|base| format!("{base}/fapi/v1/klines"))
+        .unwrap_or_else(|| BINANCE_FAPI_KLINES_URL.to_owned())
+}
+
+fn binance_weight_cooldown_key(klines_url: &str) -> String {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    klines_url.hash(&mut hasher);
+    format!("binance:fapi:weight_cooldown:{:016x}", hasher.finish())
+}
+
+pub(crate) async fn is_binance_weight_cooldown_active(klines_url: &str) -> bool {
+    if laravel::context::Context::current().is_none() {
+        return false;
+    }
+    let key = binance_weight_cooldown_key(klines_url);
+    redis::exists(key).await.unwrap_or(false)
+}
+
+async fn record_binance_weight_cooldown(klines_url: &str, secs: u64) {
+    if laravel::context::Context::current().is_none() {
+        return;
+    }
+    let key = binance_weight_cooldown_key(klines_url);
+    let result: laravel::Result<()> = match redis::default_connection() {
+        Ok(conn) => conn.command("SET").arg(&key).arg("1").arg("EX").arg(secs.max(1)).await,
+        Err(err) => Err(err.into()),
+    };
+    if let Err(err) = result {
+        tracing::warn!(error = %err, "Failed recording Binance weight cooldown in Redis");
+    }
+}
+
 pub async fn fetch_klines_page(
     client: &reqwest::Client,
     ticker: &str,
     start_ms: i64,
     end_ms: Option<i64>,
 ) -> laravel::Result<Vec<Vec<serde_json::Value>>> {
+    let url = resolve_binance_fapi_klines_url();
+    fetch_klines_with_options(
+        client,
+        &url,
+        ticker,
+        "1m",
+        Some(start_ms),
+        end_ms,
+        KLINES_PAGE_LIMIT,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_klines_with_options(
+    client: &reqwest::Client,
+    klines_url: &str,
+    ticker: &str,
+    interval: &str,
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+    limit: usize,
+    sleep_on_weight_limit: bool,
+) -> laravel::Result<Vec<Vec<serde_json::Value>>> {
     let mut attempt = 0_u32;
 
     let mut params = vec![
         ("symbol", ticker.to_string()),
-        ("interval", "1m".to_string()),
-        ("startTime", start_ms.to_string()),
+        ("interval", interval.to_string()),
     ];
+    if let Some(start) = start_ms {
+        params.push(("startTime", start.to_string()));
+    }
     if let Some(end) = end_ms {
         params.push(("endTime", end.to_string()));
     }
-    params.push(("limit", KLINES_PAGE_LIMIT.to_string()));
+    params.push(("limit", limit.clamp(1, KLINES_PAGE_LIMIT).to_string()));
 
     loop {
         let resp = client
-            .get(BINANCE_FAPI_KLINES_URL)
+            .get(klines_url)
             .query(&params)
             .send()
             .await
@@ -970,21 +1592,19 @@ pub async fn fetch_klines_page(
         {
             tracing::warn!(
                 ticker,
+                interval,
                 weight = weight_val,
-                "Binance REST 1m weight near limit; pausing 60s"
+                "Binance REST 1m weight near limit; pausing/cooling down 60s"
             );
-            task::sleep(Duration::from_secs(60)).await;
+            record_binance_weight_cooldown(klines_url, 60).await;
+            if sleep_on_weight_limit {
+                task::sleep(Duration::from_secs(60)).await;
+            }
         }
 
         let status = resp.status();
         if status == StatusCode::TOO_MANY_REQUESTS || status.as_u16() == 418 {
             attempt += 1;
-            if attempt > 5 {
-                return Err(laravel::Error::msg(format!(
-                    "Binance REST rate limited ({status}) for {ticker} after {attempt} retries"
-                )));
-            }
-
             let retry_after_secs = resp
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
@@ -992,8 +1612,17 @@ pub async fn fetch_klines_page(
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or_else(|| (1_u64 << attempt).min(60));
 
+            record_binance_weight_cooldown(klines_url, retry_after_secs).await;
+
+            if (!sleep_on_weight_limit && (attempt > 2 || retry_after_secs > 3)) || attempt > 5 {
+                return Err(laravel::Error::msg(format!(
+                    "Binance REST rate limited ({status}) for {ticker} after {attempt} retries"
+                )));
+            }
+
             tracing::warn!(
                 ticker,
+                interval,
                 status = %status,
                 retry_after_secs,
                 "Binance REST 429/418; backing off"
@@ -1058,6 +1687,21 @@ pub async fn insert_candles_1m_ignore(instrument_id: i32, bars: &[CandleBar]) ->
 }
 
 pub fn parse_rest_klines(raw: &[Vec<serde_json::Value>], now_ms: i64) -> laravel::Result<Vec<ParsedRestKline>> {
+    parse_rest_klines_inner(raw, now_ms, false)
+}
+
+pub fn parse_rest_klines_preserving_open(
+    raw: &[Vec<serde_json::Value>],
+    now_ms: i64,
+) -> laravel::Result<Vec<ParsedRestKline>> {
+    parse_rest_klines_inner(raw, now_ms, true)
+}
+
+fn parse_rest_klines_inner(
+    raw: &[Vec<serde_json::Value>],
+    now_ms: i64,
+    include_open: bool,
+) -> laravel::Result<Vec<ParsedRestKline>> {
     let mut parsed = Vec::with_capacity(raw.len());
 
     for entry in raw {
@@ -1072,7 +1716,8 @@ pub fn parse_rest_klines(raw: &[Vec<serde_json::Value>], now_ms: i64) -> laravel
             .as_i64()
             .ok_or_else(|| laravel::Error::msg("invalid kline close_time_ms"))?;
 
-        if close_time_ms >= now_ms {
+        let is_closed = close_time_ms < now_ms;
+        if !is_closed && !include_open {
             continue;
         }
 
@@ -1083,7 +1728,7 @@ pub fn parse_rest_klines(raw: &[Vec<serde_json::Value>], now_ms: i64) -> laravel
             low: parse_json_decimal(&entry[3], "low")?,
             close: parse_json_decimal(&entry[4], "close")?,
             volume: parse_json_decimal(&entry[5], "volume")?,
-            is_closed: true,
+            is_closed,
         };
 
         parsed.push(ParsedRestKline {
@@ -1139,6 +1784,40 @@ pub fn build_combined_stream_url(instruments: &[ActiveInstrument]) -> String {
         .map(|i| format!("{}@kline_1m", i.ticker.to_ascii_lowercase()))
         .collect();
     format!("{BINANCE_FSTREAM_BASE_URL}{}", streams.join("/"))
+}
+
+pub fn build_kline_subscribe_frame(tickers: &[String], id: u64) -> Option<String> {
+    let params: Vec<String> = tickers
+        .iter()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .take(MAX_SUBSCRIBE_BATCH_SIZE)
+        .map(|t| format!("{t}@kline_1m"))
+        .collect();
+    if params.is_empty() {
+        return None;
+    }
+
+    serde_json::to_string(&WsSubscribeRequest {
+        method: "SUBSCRIBE",
+        params,
+        id,
+    })
+    .ok()
+}
+
+pub fn build_kline_subscribe_frames(tickers: &[String], start_id: u64) -> Vec<String> {
+    let normalized: Vec<String> = tickers
+        .iter()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    normalized
+        .chunks(MAX_SUBSCRIBE_BATCH_SIZE)
+        .enumerate()
+        .filter_map(|(idx, chunk)| build_kline_subscribe_frame(chunk, start_id + idx as u64))
+        .collect()
 }
 
 fn err_msg(err: impl std::error::Error) -> laravel::Error {
@@ -1332,5 +2011,65 @@ mod tests {
         assert_eq!(val["close"], "42155.80");
         assert_eq!(val["volume"], "8.4321");
         assert_eq!(val["is_closed"], true);
+    }
+
+    #[test]
+    fn recent_backfill_caps_to_24h_or_resumes_from_recent_max() {
+        let now = test_now();
+        let day_ago_ms = now.minus(24.hours()).timestamp().as_second().div_euclid(60) * 60 * 1_000;
+
+        // Empty DB -> 24h ago
+        assert_eq!(compute_recent_backfill_start_ms(now.clone(), None, None), day_ago_ms);
+
+        // Empty DB with newer onboard date -> onboard_date
+        let recent_onboard = now.minus(6.hours()).timestamp();
+        assert_eq!(
+            compute_recent_backfill_start_ms(now.clone(), Some(recent_onboard), None),
+            recent_onboard.as_millisecond()
+        );
+
+        // Recent MAX(time) within 24h -> MAX(time) + 60s
+        let recent_max = now.minus(30.minutes()).timestamp().as_second();
+        assert_eq!(
+            compute_recent_backfill_start_ms(now.clone(), None, Some(recent_max)),
+            (recent_max + 60) * 1_000
+        );
+
+        // Stale MAX(time) older than 24h -> capped at 24h ago
+        let stale_max = now.minus(10.days()).timestamp().as_second();
+        assert_eq!(
+            compute_recent_backfill_start_ms(now, None, Some(stale_max)),
+            day_ago_ms
+        );
+    }
+
+    #[test]
+    fn dynamic_subscribe_frames_batch_and_lowercase_streams() {
+        let tickers: Vec<String> = (1..=53).map(|i| format!("PAIR{i}USDT")).collect();
+        let frames = build_kline_subscribe_frames(&tickers, 7);
+        assert_eq!(frames.len(), 2);
+
+        let first: serde_json::Value = serde_json::from_str(&frames[0]).expect("valid json");
+        assert_eq!(first["method"], "SUBSCRIBE");
+        assert_eq!(first["id"], 7);
+        let first_params = first["params"].as_array().expect("params");
+        assert_eq!(first_params.len(), 50);
+        assert_eq!(first_params[0], "pair1usdt@kline_1m");
+        assert_eq!(first_params[49], "pair50usdt@kline_1m");
+
+        let second: serde_json::Value = serde_json::from_str(&frames[1]).expect("valid json");
+        assert_eq!(second["method"], "SUBSCRIBE");
+        assert_eq!(second["id"], 8);
+        let second_params = second["params"].as_array().expect("params");
+        assert_eq!(second_params.len(), 3);
+        assert_eq!(second_params[0], "pair51usdt@kline_1m");
+        assert_eq!(second_params[2], "pair53usdt@kline_1m");
+
+        assert!(build_kline_subscribe_frames(&[String::new(), "   ".to_owned()], 1).is_empty());
+    }
+
+    #[test]
+    fn ws_kline_parser_ignores_subscribe_ack_frames() {
+        assert_eq!(parse_ws_kline_event(r#"{"result":null,"id":1}"#).unwrap(), None);
     }
 }

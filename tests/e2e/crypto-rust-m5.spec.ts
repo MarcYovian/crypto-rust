@@ -42,7 +42,9 @@ async function assertSecurityAndWcag(page: Page, route: string) {
   await expect(page.locator('h1')).toBeVisible();
 
   // 2. Security: Inertia data-page JSON must never leak encrypted/secret fields
-  const dataPage = await page.locator('#app').getAttribute('data-page');
+  const scriptDataPage = await page.locator('script[data-page="app"]').textContent();
+  const attrDataPage = await page.locator('#app').getAttribute('data-page');
+  const dataPage = scriptDataPage ?? attrDataPage;
   expect(dataPage).toBeTruthy();
   expect(dataPage).not.toContain('encrypted_api_key');
   expect(dataPage).not.toContain('encrypted_api_secret');
@@ -78,7 +80,7 @@ test.describe('CryptoRust M5 Full-Stack E2E & WCAG 2.2 AA Audit', () => {
     const password = 'Password123!';
 
     // 1. Auth & Dashboard (/register -> /dashboard)
-    await page.goto(`${BASE_URL}/register`, { waitUntil: 'networkidle' });
+    await page.goto(`${BASE_URL}/register`, { waitUntil: 'load' });
     await page.getByLabel('Display name').fill(`E2E Trader ${uniqueId}`);
     await page.getByLabel('Email address').fill(email);
     await page.getByLabel('Password', { exact: true }).fill(password);
@@ -101,7 +103,7 @@ test.describe('CryptoRust M5 Full-Stack E2E & WCAG 2.2 AA Audit', () => {
     await expect(page.getByText('Market Ingest', { exact: true })).toBeVisible();
 
     // 2. Credentials (/credentials)
-    await page.goto(`${BASE_URL}/credentials`, { waitUntil: 'networkidle' });
+    await page.goto(`${BASE_URL}/credentials`, { waitUntil: 'load' });
     await expect(page.getByRole('heading', { level: 1, name: 'Credentials' })).toBeVisible();
 
     // 2a. Submit MOCK key with WITHDRAW -> expect rejection, 0 rows saved
@@ -140,13 +142,13 @@ test.describe('CryptoRust M5 Full-Stack E2E & WCAG 2.2 AA Audit', () => {
     await expect(page.getByText('Mock Signal Runner')).toBeVisible({ timeout: 10000 });
 
     // 3. Signals & Trades (/signals, /trades)
-    await page.goto(`${BASE_URL}/signals`, { waitUntil: 'networkidle' });
+    await page.goto(`${BASE_URL}/signals`, { waitUntil: 'load' });
     await expect(page.getByRole('heading', { level: 1, name: 'Signals' })).toBeVisible();
 
     // 3a. Invalid signal -> REJECTED badge & reason
     await page.locator('#signal-raw-text').fill('INVALID SIGNAL WITHOUT SYMBOL OR PRICES');
     await page.getByRole('button', { name: /Parse Signal/i }).click();
-    await expect(page.getByText('REJECTED', { exact: true }).first()).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('tbody').getByText('REJECTED', { exact: true }).first()).toBeVisible({ timeout: 10000 });
 
     // 3b. Valid signal -> VALID badge & targets
     const validSignal = [
@@ -159,23 +161,23 @@ test.describe('CryptoRust M5 Full-Stack E2E & WCAG 2.2 AA Audit', () => {
     ].join('\n');
     await page.locator('#signal-raw-text').fill(validSignal);
     await page.getByRole('button', { name: /Parse Signal/i }).click();
-    await expect(page.getByText('VALID', { exact: true }).first()).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('tbody').getByText('VALID', { exact: true }).first()).toBeVisible({ timeout: 10000 });
     await expect(page.getByText(/TP1:/i).first()).toBeVisible();
 
     // 3c. Trades (/trades)
-    await page.goto(`${BASE_URL}/trades`, { waitUntil: 'networkidle' });
+    await page.goto(`${BASE_URL}/trades`, { waitUntil: 'load' });
     await expect(page.getByRole('heading', { level: 1, name: 'Trades' })).toBeVisible();
     await expect(page.getByRole('tablist', { name: /Filter trades by status/i })).toBeVisible();
     await expect(page.getByRole('heading', { name: /Trade Execution Ledger/i })).toBeVisible();
 
     // 4. Risk (/risk) & Market Data (/market-data)
-    await page.goto(`${BASE_URL}/risk`, { waitUntil: 'networkidle' });
+    await page.goto(`${BASE_URL}/risk`, { waitUntil: 'load' });
     await expect(page.getByRole('heading', { level: 1, name: 'Risk & Settings' })).toBeVisible();
     await expect(page.getByRole('heading', { name: /Trading Preferences & Risk Settings/i })).toBeVisible();
     await expect(page.locator('#risk_per_trade_pct')).toBeVisible();
     await expect(page.locator('#daily_loss_limit_pct')).toBeVisible();
 
-    await page.goto(`${BASE_URL}/market-data`, { waitUntil: 'networkidle' });
+    await page.goto(`${BASE_URL}/market-data`, { waitUntil: 'load' });
     await expect(page.getByRole('heading', { level: 1, name: 'Market Data' })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Funding Rates' })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Open Interest' })).toBeVisible();
@@ -184,7 +186,7 @@ test.describe('CryptoRust M5 Full-Stack E2E & WCAG 2.2 AA Audit', () => {
 
     // 5. Security & WCAG 2.2 AA sweep across all routes
     for (const route of AUDIT_ROUTES) {
-      await page.goto(`${BASE_URL}${route}`, { waitUntil: 'networkidle' });
+      await page.goto(`${BASE_URL}${route}`, { waitUntil: 'load' });
       await assertSecurityAndWcag(page, route);
     }
 

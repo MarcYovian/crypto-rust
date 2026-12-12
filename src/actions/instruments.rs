@@ -1,5 +1,6 @@
 use laravel::db;
 use laravel::numeric::Decimal;
+use laravel::time::Timestamp;
 use serde::Serialize;
 
 #[derive(Clone, Debug, Serialize, db::FromRow)]
@@ -19,6 +20,8 @@ pub struct InstrumentDto {
     pub tick_size: Option<Decimal>,
     pub is_active: bool,
     pub is_streaming: bool,
+    #[serde(skip_serializing)]
+    pub onboard_date: Option<Timestamp>,
 }
 
 pub async fn list_active(search: Option<&str>) -> laravel::Result<Vec<InstrumentDto>> {
@@ -46,7 +49,8 @@ pub async fn list_instruments(search: Option<&str>, include_all: bool) -> larave
                     i.volume_scale,
                     i.tick_size,
                     i.is_active,
-                    i.is_streaming
+                    i.is_streaming,
+                    i.onboard_date
                  FROM instruments i
                  JOIN exchanges e ON e.id = i.exchange_id
                  WHERE i.is_active = TRUE AND i.is_streaming = TRUE
@@ -72,7 +76,8 @@ pub async fn list_instruments(search: Option<&str>, include_all: bool) -> larave
                     i.volume_scale,
                     i.tick_size,
                     i.is_active,
-                    i.is_streaming
+                    i.is_streaming,
+                    i.onboard_date
                  FROM instruments i
                  JOIN exchanges e ON e.id = i.exchange_id
                  WHERE i.is_active = TRUE
@@ -99,7 +104,8 @@ pub async fn list_instruments(search: Option<&str>, include_all: bool) -> larave
                     i.volume_scale,
                     i.tick_size,
                     i.is_active,
-                    i.is_streaming
+                    i.is_streaming,
+                    i.onboard_date
                  FROM instruments i
                  JOIN exchanges e ON e.id = i.exchange_id
                  WHERE i.is_active = TRUE AND i.is_streaming = TRUE
@@ -127,7 +133,8 @@ pub async fn list_instruments(search: Option<&str>, include_all: bool) -> larave
                     i.volume_scale,
                     i.tick_size,
                     i.is_active,
-                    i.is_streaming
+                    i.is_streaming,
+                    i.onboard_date
                  FROM instruments i
                  JOIN exchanges e ON e.id = i.exchange_id
                  WHERE i.is_active = TRUE
@@ -157,7 +164,8 @@ pub async fn find_active_by_id(id: i32) -> laravel::Result<Option<InstrumentDto>
             i.volume_scale,
             i.tick_size,
             i.is_active,
-            i.is_streaming
+            i.is_streaming,
+            i.onboard_date
          FROM instruments i
          JOIN exchanges e ON e.id = i.exchange_id
          WHERE i.id = {id} AND i.is_active = TRUE"

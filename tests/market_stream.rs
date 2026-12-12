@@ -4,8 +4,9 @@ use std::str::FromStr;
 use app::console::sync_instruments::{SyncedBinanceInstrument, upsert_binance_instruments};
 use app::models::Instrument;
 use app::services::binance_market_stream::{
-    MarkPriceInfo, TickerSnapshot, handle_ticker_ws_text_frame, handle_ws_text_frame, load_active_binance_instruments,
-    upsert_candles_1m, warmup_aggregators,
+    MarkPriceInfo, STREAM_SUBSCRIBE_CHANNEL, TickerSnapshot, build_kline_subscribe_frames,
+    compute_recent_backfill_start_ms, handle_ticker_ws_text_frame, handle_ws_text_frame,
+    load_active_binance_instruments, notify_stream_subscribe, upsert_candles_1m, warmup_aggregators,
 };
 use app::services::kline_aggregator::{CandleBar, ChartTimeframe, MultiTfAggregator};
 use laravel::db;
@@ -521,6 +522,55 @@ async fn ticker_ws_frame_merges_mark_price_filters_active_and_publishes_to_redis
     assert!(redis::get(ignored_key).await?.is_none());
 
     let _: usize = conn.del(ticker_key).await?;
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn dynamic_subscribe_payload_and_notification_roundtrip(_app: Application) -> laravel::Result<()> {
+    assert_eq!(STREAM_SUBSCRIBE_CHANNEL, "market:stream:subscribe");
+
+    let mut sub = redis::default_connection()?
+        .subscribe(STREAM_SUBSCRIBE_CHANNEL)
+        .await?;
+
+    notify_stream_subscribe(9876).await?;
+
+    let msg = task::timeout(2.seconds(), sub.next())
+        .await
+        .map_err(|_| laravel::Error::msg("timed out waiting for stream subscribe pubsub"))?
+        .expect("stream subscribe message");
+    assert_eq!(msg.text().trim(), "9876");
+
+    let tickers: Vec<String> = (1..=55).map(|i| format!("COIN{i}USDT")).collect();
+    let frames = build_kline_subscribe_frames(&tickers, 10);
+    assert_eq!(frames.len(), 2);
+
+    let first: serde_json::Value = serde_json::from_str(&frames[0])?;
+    assert_eq!(first["method"], "SUBSCRIBE");
+    assert_eq!(first["id"], 10);
+    assert_eq!(first["params"].as_array().expect("params").len(), 50);
+    assert_eq!(first["params"][0], "coin1usdt@kline_1m");
+
+    let second: serde_json::Value = serde_json::from_str(&frames[1])?;
+    assert_eq!(second["method"], "SUBSCRIBE");
+    assert_eq!(second["id"], 11);
+    assert_eq!(second["params"].as_array().expect("params").len(), 5);
+    assert_eq!(second["params"][4], "coin55usdt@kline_1m");
+
+    let now = "2026-12-12T00:00:00Z[UTC]"
+        .parse::<laravel::time::ZonedDateTime>()
+        .expect("valid timestamp");
+    let day_ago_ms = now.minus(24.hours()).timestamp().as_second().div_euclid(60) * 60 * 1_000;
+    let recent_epoch = now.minus(15.minutes()).timestamp().as_second();
+    assert_eq!(
+        compute_recent_backfill_start_ms(now.clone(), None, Some(recent_epoch)),
+        (recent_epoch + 60) * 1_000
+    );
+    assert_eq!(
+        compute_recent_backfill_start_ms(now, None, Some(recent_epoch - 10 * 86_400)),
+        day_ago_ms
+    );
 
     Ok(())
 }

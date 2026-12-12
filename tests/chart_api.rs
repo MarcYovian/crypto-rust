@@ -1,15 +1,22 @@
 use std::str::FromStr;
+use std::time::Duration;
 
+use app::actions::candles::{build_candle_fetch_lock_key, load_bars};
+use app::actions::instruments::find_active_by_id;
 use app::http::handlers::ws::CandlePubSubHub;
 use app::models::{ChartLayout, Instrument, LayoutIndicator, User};
-use app::services::binance_market_stream::RedisCandlePayload;
+use app::services::binance_market_stream::{RedisCandlePayload, STREAM_SUBSCRIBE_CHANNEL};
 use app::services::kline_aggregator::{CandleBar, ChartTimeframe};
 use laravel::db;
 use laravel::redis;
+use laravel::stream::StreamExt;
 use laravel::testing::prelude::*;
+use laravel::time::Timestamp;
 use rust_decimal::Decimal;
 use serde_json::json;
 use uuid::Uuid;
+use wiremock::matchers::{method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn dec(value: &str) -> Decimal {
     Decimal::from_str(value).expect("valid decimal")
@@ -728,5 +735,345 @@ async fn candle_pubsub_hub_fans_out_redis_messages(app: Application) -> laravel:
     assert_eq!(ticker_msg["symbol"], "TESTPUBSUBBTCUSDT");
     assert_eq!(ticker_msg["last_price"], "95000.5");
 
+    Ok(())
+}
+
+fn kline_row(
+    open_ms: i64,
+    close_ms: i64,
+    open: &str,
+    high: &str,
+    low: &str,
+    close: &str,
+    volume: &str,
+) -> serde_json::Value {
+    json!([
+        open_ms,
+        open,
+        high,
+        low,
+        close,
+        volume,
+        close_ms,
+        "0",
+        1,
+        "0",
+        "0",
+        "0"
+    ])
+}
+
+#[tokio::test]
+async fn candles_endpoint_hydrates_1m_from_binance_rest_and_flips_streaming() -> laravel::Result<()> {
+    let server = MockServer::start().await;
+    let base_secs = 1_700_100_000_i64;
+    let rows: Vec<serde_json::Value> = (0..5_i64)
+        .map(|i| {
+            let open_ms = (base_secs + i * 60) * 1_000;
+            kline_row(
+                open_ms,
+                open_ms + 59_999,
+                &format!("{}", 42000 + i * 10),
+                &format!("{}", 42015 + i * 10),
+                &format!("{}", 41990 + i * 10),
+                &format!("{}", 42005 + i * 10),
+                "12.5",
+            )
+        })
+        .collect();
+
+    Mock::given(method("GET"))
+        .and(path("/fapi/v1/klines"))
+        .and(query_param("interval", "1m"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(rows))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let app = app::testing::configure()
+        .with_env("BINANCE_FAPI_URL", server.uri())
+        .create();
+
+    app.scope(async || {
+        let user = User::factory().create().await?;
+        let instrument = Instrument::factory().binance().create().await?;
+        assert!(!instrument.is_streaming);
+
+        let mut sub = redis::default_connection()?
+            .subscribe(STREAM_SUBSCRIBE_CHANNEL)
+            .await?;
+
+        let to_ts = base_secs + 5 * 60;
+        let url = format!(
+            "/api/v1/candles?instrument_id={}&tf=1m&to={to_ts}&limit=5",
+            instrument.id
+        );
+        let res = app.get(&url).acting_as(&user).await;
+        res.assert_ok()
+            .assert_json_path("success", true)
+            .assert_json_path("data.tf", "1m");
+
+        let body: serde_json::Value = serde_json::from_str(&res.text()).expect("json");
+        let candles = body["data"]["candles"].as_array().expect("candles");
+        assert_eq!(candles.len(), 5);
+        assert_eq!(candles[0]["time"], json!(base_secs));
+        assert_eq!(candles[4]["time"], json!(base_secs + 240));
+        assert_eq!(dec(candles[0]["open"].as_str().unwrap()), dec("42000"));
+        assert_eq!(dec(candles[4]["close"].as_str().unwrap()), dec("42045"));
+        assert_eq!(candles[4]["is_closed"], json!(true));
+
+        let updated = Instrument::find_or_fail(instrument.id).await?;
+        assert!(updated.is_streaming, "opening chart must flip is_streaming = TRUE");
+
+        let sub_msg = tokio::time::timeout(Duration::from_secs(2), sub.next())
+            .await
+            .map_err(|_| laravel::Error::msg("timed out waiting for stream subscribe notification"))?
+            .expect("subscribe message");
+        assert_eq!(sub_msg.text().trim(), instrument.id.to_string());
+
+        let row_count: i64 = db::query!("SELECT COUNT(*) FROM candles_1m WHERE instrument_id = {instrument.id}")
+            .scalar()
+            .await?
+            .unwrap_or(0);
+        assert_eq!(row_count, 5, "1m hydration must persist closed bars to candles_1m");
+
+        // Second request must be served directly from DB without another Binance REST call.
+        let res2 = app.get(&url).acting_as(&user).await;
+        res2.assert_ok();
+        let body2: serde_json::Value = serde_json::from_str(&res2.text()).expect("json");
+        assert_eq!(body2["data"]["candles"].as_array().expect("candles").len(), 5);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    server.verify().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn candles_endpoint_fast_paths_1d_hydration_without_1m_rows() -> laravel::Result<()> {
+    let server = MockServer::start().await;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs() as i64;
+    let today_bucket = ChartTimeframe::D1.bucket_start(now_secs);
+
+    let rows = vec![
+        kline_row(
+            (today_bucket - 2 * 86_400) * 1_000,
+            (today_bucket - 86_400) * 1_000 - 1,
+            "90000",
+            "92000",
+            "89500",
+            "91500",
+            "1000",
+        ),
+        kline_row(
+            (today_bucket - 86_400) * 1_000,
+            today_bucket * 1_000 - 1,
+            "91500",
+            "93500",
+            "91000",
+            "93000",
+            "1200",
+        ),
+        kline_row(
+            today_bucket * 1_000,
+            (today_bucket + 86_400) * 1_000 - 1,
+            "93000",
+            "94500",
+            "92800",
+            "94200",
+            "450",
+        ),
+    ];
+
+    Mock::given(method("GET"))
+        .and(path("/fapi/v1/klines"))
+        .and(query_param("interval", "1d"))
+        .and(query_param("limit", "3"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(rows))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let app = app::testing::configure()
+        .with_env("BINANCE_FAPI_URL", server.uri())
+        .create();
+
+    app.scope(async || {
+        let user = User::factory().create().await?;
+        let instrument = Instrument::factory().binance().streaming().create().await?;
+
+        let res = app
+            .get(format!(
+                "/api/v1/candles?instrument_id={}&tf=1d&limit=3",
+                instrument.id
+            ))
+            .acting_as(&user)
+            .await;
+        res.assert_ok()
+            .assert_json_path("success", true)
+            .assert_json_path("data.tf", "1d");
+
+        let body: serde_json::Value = serde_json::from_str(&res.text()).expect("json");
+        let candles = body["data"]["candles"].as_array().expect("candles");
+        assert_eq!(candles.len(), 3);
+        assert_eq!(candles[0]["time"], json!(today_bucket - 2 * 86_400));
+        assert_eq!(candles[0]["is_closed"], json!(true));
+        assert_eq!(candles[1]["is_closed"], json!(true));
+        assert_eq!(candles[2]["time"], json!(today_bucket));
+        assert_eq!(candles[2]["is_closed"], json!(false));
+        assert_eq!(dec(candles[2]["close"].as_str().unwrap()), dec("94200"));
+
+        let row_count: i64 = db::query!("SELECT COUNT(*) FROM candles_1m WHERE instrument_id = {instrument.id}")
+            .scalar()
+            .await?
+            .unwrap_or(0);
+        assert_eq!(row_count, 0, "1d fast-path must not backfill 1m rows");
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    server.verify().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn candles_single_flight_lock_deduplicates_concurrent_fetches() -> laravel::Result<()> {
+    assert_eq!(
+        build_candle_fetch_lock_key(42, ChartTimeframe::M15, 1_700_000_100),
+        "candle_fetch:42:15m:1700000100"
+    );
+
+    let server = MockServer::start().await;
+    let base_secs = 1_700_300_000_i64;
+    let rows: Vec<serde_json::Value> = (0..4_i64)
+        .map(|i| {
+            let open_ms = (base_secs + i * 60) * 1_000;
+            kline_row(open_ms, open_ms + 59_999, "100", "105", "99", "103", "5")
+        })
+        .collect();
+
+    Mock::given(method("GET"))
+        .and(path("/fapi/v1/klines"))
+        .and(query_param("interval", "1m"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(250))
+                .set_body_json(rows),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let app = app::testing::configure()
+        .with_env("BINANCE_FAPI_URL", server.uri())
+        .create();
+
+    app.scope(async || {
+        let instrument = Instrument::factory().binance().streaming().create().await?;
+        let dto = find_active_by_id(instrument.id).await?.expect("instrument dto");
+        let to_ts = base_secs + 4 * 60;
+
+        let (res_a, res_b) = tokio::join!(
+            load_bars(&dto, ChartTimeframe::M1, Some(to_ts), 4),
+            load_bars(&dto, ChartTimeframe::M1, Some(to_ts), 4),
+        );
+
+        let bars_a = res_a?;
+        let bars_b = res_b?;
+        assert_eq!(bars_a.len(), 4);
+        assert_eq!(bars_b.len(), 4);
+        assert_eq!(bars_a[0].time, base_secs);
+        assert_eq!(bars_b[3].time, base_secs + 180);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    server.verify().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn candles_respects_onboard_date_and_rate_limit_weight_cooldown() -> laravel::Result<()> {
+    let server = MockServer::start().await;
+    let base_day = 1_700_611_200_i64; // divisible by 86400
+
+    let app = app::testing::configure()
+        .with_env("BINANCE_FAPI_URL", server.uri())
+        .create();
+
+    app.scope(async || {
+        let onboard = Timestamp::from_second(1_700_500_000).expect("timestamp");
+        let mut onboarded = Instrument::factory().binance().streaming().create().await?;
+        laravel::model::update!(onboarded {
+            onboard_date: Some(onboard),
+        })
+        .await?;
+        let onboarded_dto = find_active_by_id(onboarded.id).await?.expect("dto");
+
+        let inst_weight_hit = Instrument::factory().binance().streaming().create().await?;
+        let inst_blocked = Instrument::factory().binance().streaming().create().await?;
+        let dto_weight_hit = find_active_by_id(inst_weight_hit.id).await?.expect("dto1");
+        let dto_blocked = find_active_by_id(inst_blocked.id).await?.expect("dto2");
+
+        Mock::given(method("GET"))
+            .and(path("/fapi/v1/klines"))
+            .and(query_param("symbol", onboarded.ticker.as_str()))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/fapi/v1/klines"))
+            .and(query_param("symbol", inst_weight_hit.ticker.as_str()))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-mbx-used-weight-1m", "1850")
+                    .set_body_json(vec![kline_row(
+                        (base_day - 86_400) * 1_000,
+                        base_day * 1_000 - 1,
+                        "200",
+                        "210",
+                        "195",
+                        "205",
+                        "50",
+                    )]),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/fapi/v1/klines"))
+            .and(query_param("symbol", inst_blocked.ticker.as_str()))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        // Before onboard_date: must not call Binance REST.
+        let before_onboard = load_bars(&onboarded_dto, ChartTimeframe::M1, Some(1_700_500_000), 10).await?;
+        assert!(before_onboard.is_empty());
+
+        // First request hits weight >= 1800, succeeds, and triggers cooldown.
+        let first = load_bars(&dto_weight_hit, ChartTimeframe::D1, Some(base_day + 86_400), 1).await?;
+        assert_eq!(first.len(), 1);
+
+        // Second request during cooldown skips upstream REST call completely.
+        let second = load_bars(&dto_blocked, ChartTimeframe::D1, Some(base_day + 86_400), 1).await?;
+        assert!(second.is_empty());
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    server.verify().await;
     Ok(())
 }

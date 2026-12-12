@@ -82,6 +82,7 @@ struct WatchlistItemJoinRow {
     tick_size: Option<Decimal>,
     is_active: bool,
     is_streaming: bool,
+    onboard_date: Option<Timestamp>,
 }
 
 #[laravel::input]
@@ -429,7 +430,8 @@ async fn hydrate_watchlists(rows: Vec<WatchlistRow>) -> laravel::Result<Vec<Watc
             i.volume_scale,
             i.tick_size,
             i.is_active,
-            i.is_streaming
+            i.is_streaming,
+            i.onboard_date
          FROM watchlist_items wi
          JOIN instruments i ON i.id = wi.instrument_id
          JOIN exchanges e ON e.id = i.exchange_id
@@ -476,6 +478,7 @@ async fn hydrate_watchlists(rows: Vec<WatchlistRow>) -> laravel::Result<Vec<Watc
                 tick_size: row.tick_size,
                 is_active: row.is_active,
                 is_streaming: row.is_streaming,
+                onboard_date: row.onboard_date,
             },
             ticker_snapshot: snapshot,
         };

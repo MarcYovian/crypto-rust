@@ -190,6 +190,8 @@ export default function ChartIndex({ instruments = [], layouts: initialLayouts =
     const [loadingCandles, setLoadingCandles] = useState<boolean>(false);
     const [loadingOlder, setLoadingOlder] = useState<boolean>(false);
     const [hasMoreOlder, setHasMoreOlder] = useState<boolean>(true);
+    const loadingOlderRef = useRef<boolean>(false);
+    const olderDebounceRef = useRef<number | null>(null);
 
     const [wsStatus, setWsStatus] = useState<'connected' | 'connecting'>('connecting');
     const [drawerOpen, setDrawerOpen] = useState(false);
@@ -490,46 +492,72 @@ export default function ChartIndex({ instruments = [], layouts: initialLayouts =
         return () => controller.abort();
     }, [selectedInstrument?.id, timeframe]);
 
+    useEffect(() => {
+        loadingOlderRef.current = false;
+        return () => {
+            if (olderDebounceRef.current !== null) {
+                window.clearTimeout(olderDebounceRef.current);
+                olderDebounceRef.current = null;
+            }
+        };
+    }, [selectedInstrument?.id, timeframe]);
+
     // Infinite scroll older bars handler
     const handleLoadMoreOlder = useCallback(
         async (oldestTime: number) => {
-            if (!selectedInstrument || loadingOlder || !hasMoreOlder) return;
-
-            setLoadingOlder(true);
-            try {
-                const res = await fetch(
-                    `/api/v1/candles?instrument_id=${selectedInstrument.id}&tf=${encodeURIComponent(timeframe)}&to=${oldestTime}&limit=500`,
-                    {
-                        headers: { Accept: 'application/json' },
-                        credentials: 'same-origin',
-                    },
-                );
-
-                if (!res.ok) return;
-                const payload = (await res.json()) as ApiSuccessEnvelope<{
-                    candles: RawCandleBar[];
-                }>;
-
-                const olderBars = (payload.data?.candles ?? [])
-                    .map(parseCandleBar)
-                    .filter((bar): bar is CandleData => bar !== null && bar.time < oldestTime)
-                    .sort((a, b) => a.time - b.time);
-
-                if (olderBars.length < 500) {
-                    setHasMoreOlder(false);
-                }
-
-                if (olderBars.length > 0) {
-                    setCandles((prev) => {
-                        const existingTimes = new Set(prev.map((c) => c.time));
-                        const uniqueOlder = olderBars.filter((c) => !existingTimes.has(c.time));
-                        return uniqueOlder.length > 0 ? [...uniqueOlder, ...prev] : prev;
-                    });
-                    setDatasetVersion((v) => v + 1);
-                }
-            } finally {
-                setLoadingOlder(false);
+            if (!selectedInstrument || loadingOlderRef.current || loadingOlder || !hasMoreOlder) {
+                return;
             }
+
+            if (olderDebounceRef.current !== null) {
+                window.clearTimeout(olderDebounceRef.current);
+            }
+
+            olderDebounceRef.current = window.setTimeout(() => {
+                olderDebounceRef.current = null;
+                if (!selectedInstrument || loadingOlderRef.current || !hasMoreOlder) return;
+
+                loadingOlderRef.current = true;
+                setLoadingOlder(true);
+
+                void (async () => {
+                    try {
+                        const res = await fetch(
+                            `/api/v1/candles?instrument_id=${selectedInstrument.id}&tf=${encodeURIComponent(timeframe)}&to=${oldestTime}&limit=500`,
+                            {
+                                headers: { Accept: 'application/json' },
+                                credentials: 'same-origin',
+                            },
+                        );
+
+                        if (!res.ok) return;
+                        const payload = (await res.json()) as ApiSuccessEnvelope<{
+                            candles: RawCandleBar[];
+                        }>;
+
+                        const olderBars = (payload.data?.candles ?? [])
+                            .map(parseCandleBar)
+                            .filter((bar): bar is CandleData => bar !== null && bar.time < oldestTime)
+                            .sort((a, b) => a.time - b.time);
+
+                        if (olderBars.length < 500) {
+                            setHasMoreOlder(false);
+                        }
+
+                        if (olderBars.length > 0) {
+                            setCandles((prev) => {
+                                const existingTimes = new Set(prev.map((c) => c.time));
+                                const uniqueOlder = olderBars.filter((c) => !existingTimes.has(c.time));
+                                return uniqueOlder.length > 0 ? [...uniqueOlder, ...prev] : prev;
+                            });
+                            setDatasetVersion((v) => v + 1);
+                        }
+                    } finally {
+                        loadingOlderRef.current = false;
+                        setLoadingOlder(false);
+                    }
+                })();
+            }, 250);
         },
         [selectedInstrument, timeframe, loadingOlder, hasMoreOlder],
     );
