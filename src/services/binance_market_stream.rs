@@ -1488,18 +1488,26 @@ fn configured_fapi_base_url() -> Option<String> {
         .filter(|url| !url.is_empty())
 }
 
-pub(crate) fn binance_fapi_klines_url_for_hydration() -> Option<String> {
+pub(crate) fn resolve_binance_fapi_url_if_enabled(path: &str, default_url: &str) -> Option<String> {
     match configured_fapi_base_url() {
-        Some(base) => Some(format!("{base}/fapi/v1/klines")),
+        Some(base) => Some(format!("{base}{path}")),
         None if is_test_environment() => None,
-        None => Some(BINANCE_FAPI_KLINES_URL.to_owned()),
+        None => Some(default_url.to_owned()),
     }
 }
 
-pub(crate) fn resolve_binance_fapi_klines_url() -> String {
+pub(crate) fn resolve_binance_fapi_url_with_default(path: &str, default_url: &str) -> String {
     configured_fapi_base_url()
-        .map(|base| format!("{base}/fapi/v1/klines"))
-        .unwrap_or_else(|| BINANCE_FAPI_KLINES_URL.to_owned())
+        .map(|base| format!("{base}{path}"))
+        .unwrap_or_else(|| default_url.to_owned())
+}
+
+pub(crate) fn binance_fapi_klines_url_for_hydration() -> Option<String> {
+    resolve_binance_fapi_url_if_enabled("/fapi/v1/klines", BINANCE_FAPI_KLINES_URL)
+}
+
+pub(crate) fn resolve_binance_fapi_klines_url() -> String {
+    resolve_binance_fapi_url_with_default("/fapi/v1/klines", BINANCE_FAPI_KLINES_URL)
 }
 
 fn binance_weight_cooldown_key(klines_url: &str) -> String {
@@ -1820,7 +1828,7 @@ pub fn build_kline_subscribe_frames(tickers: &[String], start_id: u64) -> Vec<St
         .collect()
 }
 
-fn err_msg(err: impl std::error::Error) -> laravel::Error {
+pub(crate) fn err_msg(err: impl std::error::Error) -> laravel::Error {
     let mut parts = vec![err.to_string()];
     let mut current = err.source();
     while let Some(source) = current {

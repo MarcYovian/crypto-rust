@@ -1,222 +1,27 @@
-use std::str::FromStr;
-use std::time::Duration;
-
 use laravel::console::{Console, command};
-use laravel::db::{self, values};
-use laravel::numeric::Decimal;
-use laravel::time::Timestamp;
-use serde::Deserialize;
 
-const BINANCE_FAPI_EXCHANGE_INFO_URL: &str = "https://fapi.binance.com/fapi/v1/exchangeInfo";
-const UPSERT_CHUNK_SIZE: usize = 200;
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct SyncedBinanceInstrument {
-    pub ticker: String,
-    pub name: String,
-    pub base_currency: String,
-    pub quote_currency: String,
-    pub price_scale: i16,
-    pub volume_scale: i16,
-    pub tick_size: Option<Decimal>,
-    pub step_size: Option<Decimal>,
-    pub onboard_date: Option<Timestamp>,
-}
-
-#[derive(Debug, Deserialize)]
-struct BinanceExchangeInfo {
-    #[serde(default)]
-    symbols: Vec<BinanceSymbol>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BinanceSymbol {
-    symbol: String,
-    #[serde(default)]
-    contract_type: Option<String>,
-    #[serde(default)]
-    status: String,
-    #[serde(default)]
-    onboard_date: Option<i64>,
-    base_asset: String,
-    quote_asset: String,
-    #[serde(default)]
-    price_precision: i32,
-    #[serde(default)]
-    quantity_precision: i32,
-    #[serde(default)]
-    filters: Vec<BinanceSymbolFilter>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BinanceSymbolFilter {
-    filter_type: String,
-    #[serde(default)]
-    tick_size: Option<String>,
-    #[serde(default)]
-    step_size: Option<String>,
-}
+pub use crate::actions::instruments::{
+    SyncedBinanceInstrument, parse_binance_usdm_symbols, upsert_binance_instruments,
+};
 
 /// Sync Binance USD-M Futures perpetual instruments into the instruments table.
 #[command("instruments:sync-binance-usdm")]
 pub async fn sync_binance_usdm(console: &mut Console) -> laravel::Result<()> {
-    let exchange_id: Option<i16> = db::query!("SELECT id FROM exchanges WHERE code = 'BINANCE_FUTURES' LIMIT 1")
-        .scalar()
-        .await?;
-    let exchange_id = exchange_id.ok_or_else(|| laravel::Error::msg("BINANCE_FUTURES exchange is not configured"))?;
-
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(err_msg)?;
-
     console.info("Fetching Binance USD-M Futures exchange info...");
-    let response = client
-        .get(BINANCE_FAPI_EXCHANGE_INFO_URL)
-        .send()
-        .await
-        .map_err(err_msg)?;
-
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        return Err(laravel::Error::msg(format!(
-            "Binance exchangeInfo request failed with status {status}: {body}"
-        )));
-    }
-
-    let body = response.text().await.map_err(err_msg)?;
-    let items = parse_binance_usdm_symbols(&body)?;
-    let count = upsert_binance_instruments(exchange_id, &items).await?;
+    let url = crate::actions::instruments::resolve_binance_exchange_info_url_for_cli();
+    let count = crate::actions::instruments::sync_binance_usdm_from_url(&url).await?;
 
     console.success(format!("Synced {count} Binance USD-M Futures perpetual instruments."));
 
     Ok(())
 }
 
-pub fn parse_binance_usdm_symbols(raw_json: &str) -> laravel::Result<Vec<SyncedBinanceInstrument>> {
-    let exchange_info: BinanceExchangeInfo = serde_json::from_str(raw_json).map_err(err_msg)?;
-
-    let mut items = Vec::new();
-    for symbol in exchange_info.symbols {
-        if symbol.status != "TRADING" || symbol.contract_type.as_deref() != Some("PERPETUAL") {
-            continue;
-        }
-
-        let mut tick_size = None;
-        let mut step_size = None;
-        for filter in &symbol.filters {
-            match filter.filter_type.as_str() {
-                "PRICE_FILTER" => {
-                    tick_size = parse_optional_decimal(filter.tick_size.as_deref())?;
-                }
-                "LOT_SIZE" => {
-                    step_size = parse_optional_decimal(filter.step_size.as_deref())?;
-                }
-                _ => {}
-            }
-        }
-
-        let onboard_date = symbol
-            .onboard_date
-            .map(Timestamp::from_millisecond)
-            .transpose()
-            .map_err(err_msg)?;
-        let base_currency = symbol.base_asset.trim().to_string();
-
-        items.push(SyncedBinanceInstrument {
-            ticker: symbol.symbol.trim().to_ascii_uppercase(),
-            name: format!("{base_currency} Perpetual"),
-            base_currency,
-            quote_currency: symbol.quote_asset.trim().to_string(),
-            price_scale: to_scale(symbol.price_precision),
-            volume_scale: to_scale(symbol.quantity_precision),
-            tick_size,
-            step_size,
-            onboard_date,
-        });
-    }
-
-    Ok(items)
-}
-
-pub async fn upsert_binance_instruments(exchange_id: i16, items: &[SyncedBinanceInstrument]) -> laravel::Result<usize> {
-    if items.is_empty() {
-        return Ok(0);
-    }
-
-    let now = laravel::now().timestamp();
-    let mut affected = 0_u64;
-
-    for chunk in items.chunks(UPSERT_CHUNK_SIZE) {
-        let mut rows = Vec::with_capacity(chunk.len());
-        for item in chunk {
-            rows.push(values! {
-                exchange_id: exchange_id,
-                ticker: &item.ticker,
-                name: &item.name,
-                asset_type: "CRYPTO",
-                base_currency: &item.base_currency,
-                quote_currency: &item.quote_currency,
-                price_scale: item.price_scale,
-                volume_scale: item.volume_scale,
-                is_active: true,
-                is_streaming: false,
-                tick_size: item.tick_size.clone(),
-                step_size: item.step_size.clone(),
-                onboard_date: item.onboard_date,
-                created_at: now,
-                updated_at: now,
-            });
-        }
-
-        affected += db::table("instruments")
-            .upsert(
-                rows,
-                ["exchange_id", "ticker"],
-                [
-                    "asset_type",
-                    "base_currency",
-                    "quote_currency",
-                    "price_scale",
-                    "volume_scale",
-                    "is_active",
-                    "tick_size",
-                    "step_size",
-                    "onboard_date",
-                    "updated_at",
-                ],
-            )
-            .await?;
-    }
-
-    Ok(affected as usize)
-}
-
-fn parse_optional_decimal(raw: Option<&str>) -> laravel::Result<Option<Decimal>> {
-    raw.map(|value| Decimal::from_str(value.trim()).map_err(err_msg))
-        .transpose()
-}
-
-fn to_scale(precision: i32) -> i16 {
-    i16::try_from(precision.max(0)).unwrap_or(i16::MAX)
-}
-
-fn err_msg(err: impl std::error::Error) -> laravel::Error {
-    let mut parts = vec![err.to_string()];
-    let mut current = err.source();
-    while let Some(source) = current {
-        parts.push(source.to_string());
-        current = source.source();
-    }
-    laravel::Error::msg(parts.join(": "))
-}
-
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
+    use laravel::numeric::Decimal;
+
     use super::*;
 
     #[test]

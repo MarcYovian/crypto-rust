@@ -7,7 +7,6 @@ use laravel::model::update;
 use laravel::redis;
 use laravel::task;
 use rust_decimal::Decimal;
-use uuid::Uuid;
 
 use crate::actions::instruments::InstrumentDto;
 use crate::models::Instrument;
@@ -17,6 +16,7 @@ use crate::services::binance_market_stream::{
     parse_rest_klines_preserving_open, upsert_candles_1m,
 };
 use crate::services::kline_aggregator::{CandleBar, ChartTimeframe};
+use crate::services::redis_lock;
 
 const HYDRATION_LOCK_TTL_SECS: u64 = 15;
 const HYDRATION_LOCK_WAIT_ATTEMPTS: usize = 5;
@@ -147,8 +147,7 @@ async fn hydrate_bars_with_single_flight(
         return Ok(merge_bar_slices(current_bars, cached, limit));
     }
 
-    let lock_token = Uuid::new_v4().to_string();
-    if try_acquire_fetch_lock(&lock_key, &lock_token).await? {
+    if let Some(lock_token) = redis_lock::acquire_lock(&lock_key, HYDRATION_LOCK_TTL_SECS).await? {
         let outcome = execute_hydration_fetch(
             instrument,
             tf,
@@ -164,13 +163,13 @@ async fn hydrate_bars_with_single_flight(
             current_bars,
         )
         .await;
-        release_fetch_lock(&lock_key, &lock_token).await;
+        redis_lock::release_lock_quietly(&lock_key, &lock_token).await;
         return outcome;
     }
 
     for _ in 0..HYDRATION_LOCK_WAIT_ATTEMPTS {
         task::sleep(HYDRATION_LOCK_WAIT_INTERVAL).await;
-        if !redis_key_exists(&lock_key).await {
+        if !redis_lock::key_exists(&lock_key).await {
             break;
         }
     }
@@ -181,13 +180,13 @@ async fn hydrate_bars_with_single_flight(
 
     let refreshed = query_db_bars(instrument.id, tf, to, limit, now_secs).await?;
     if (refreshed.len() as i64) >= limit
-        || redis_key_exists(&done_marker_key).await
-        || redis_key_exists(&lock_key).await
+        || redis_lock::key_exists(&done_marker_key).await
+        || redis_lock::key_exists(&lock_key).await
     {
         return Ok(refreshed);
     }
 
-    if try_acquire_fetch_lock(&lock_key, &lock_token).await? {
+    if let Some(lock_token) = redis_lock::acquire_lock(&lock_key, HYDRATION_LOCK_TTL_SECS).await? {
         let outcome = execute_hydration_fetch(
             instrument,
             tf,
@@ -203,7 +202,7 @@ async fn hydrate_bars_with_single_flight(
             refreshed,
         )
         .await;
-        release_fetch_lock(&lock_key, &lock_token).await;
+        redis_lock::release_lock_quietly(&lock_key, &lock_token).await;
         return outcome;
     }
 
@@ -291,7 +290,7 @@ async fn execute_hydration_fetch(
             }
         }
 
-        set_redis_flag(done_marker_key, HYDRATED_MARKER_TTL_SECS).await;
+        redis_lock::set_flag(done_marker_key, HYDRATED_MARKER_TTL_SECS).await;
         return Ok(db_bars);
     }
 
@@ -315,14 +314,14 @@ async fn execute_hydration_fetch(
         .collect();
 
     if fetched.is_empty() {
-        set_redis_flag(done_marker_key, HYDRATED_MARKER_TTL_SECS).await;
+        redis_lock::set_flag(done_marker_key, HYDRATED_MARKER_TTL_SECS).await;
         return Ok(current_bars);
     }
 
     fetched.sort_by_key(|bar| bar.time);
     fetched.dedup_by_key(|bar| bar.time);
     write_cached_bars(fast_cache_key, &fetched, FAST_PATH_CACHE_TTL_SECS).await;
-    set_redis_flag(done_marker_key, HYDRATED_MARKER_TTL_SECS).await;
+    redis_lock::set_flag(done_marker_key, HYDRATED_MARKER_TTL_SECS).await;
 
     Ok(merge_bar_slices(current_bars, fetched, limit))
 }
@@ -363,45 +362,6 @@ async fn merge_live_redis_bar(
 
 pub fn build_candle_fetch_lock_key(instrument_id: i32, tf: ChartTimeframe, to_bucket: i64) -> String {
     format!("candle_fetch:{instrument_id}:{}:{to_bucket}", tf.as_str())
-}
-
-async fn try_acquire_fetch_lock(lock_key: &str, token: &str) -> laravel::Result<bool> {
-    let acquired: Option<String> = redis::default_connection()?
-        .command("SET")
-        .arg(lock_key)
-        .arg(token)
-        .arg("NX")
-        .arg("EX")
-        .arg(HYDRATION_LOCK_TTL_SECS)
-        .await?;
-    Ok(acquired.is_some())
-}
-
-async fn release_fetch_lock(lock_key: &str, token: &str) {
-    let Ok(conn) = redis::default_connection() else {
-        return;
-    };
-    let result: laravel::Result<i64> = conn
-        .eval(
-            r#"if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("DEL", KEYS[1]) else return 0 end"#,
-        )
-        .key(lock_key)
-        .arg(token)
-        .await;
-    if let Err(err) = result {
-        tracing::warn!(lock_key, error = %err, "Failed releasing candle hydration lock");
-    }
-}
-
-async fn redis_key_exists(key: &str) -> bool {
-    redis::exists(key).await.unwrap_or(false)
-}
-
-async fn set_redis_flag(key: &str, ttl_secs: u64) {
-    let Ok(conn) = redis::default_connection() else {
-        return;
-    };
-    let _: laravel::Result<()> = conn.command("SET").arg(key).arg("1").arg("EX").arg(ttl_secs).await;
 }
 
 async fn read_cached_bars(key: &str) -> Option<Vec<CandleBar>> {

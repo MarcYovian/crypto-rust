@@ -2,13 +2,15 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use app::actions::candles::{build_candle_fetch_lock_key, load_bars};
-use app::actions::instruments::find_active_by_id;
+use app::actions::instruments::{
+    BINANCE_MISS_SYNC_COOLDOWN_KEY, BINANCE_SYNC_LOCK_KEY, BINANCE_SYNCED_MARKER_KEY, find_active_by_id,
+};
 use app::http::handlers::ws::CandlePubSubHub;
 use app::models::{ChartLayout, Instrument, LayoutIndicator, User};
 use app::services::binance_market_stream::{RedisCandlePayload, STREAM_SUBSCRIBE_CHANNEL};
 use app::services::kline_aggregator::{CandleBar, ChartTimeframe};
 use laravel::db;
-use laravel::redis;
+use laravel::redis::{self, Commands};
 use laravel::stream::StreamExt;
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
@@ -651,8 +653,108 @@ async fn chart_page_renders_inertia_props(app: Application) -> laravel::Result<(
         .has("instruments.0.tick_size")
         .has("layouts")
         .has("layouts.0.indicators")
+        .equals("initial_instrument_id", serde_json::Value::Null)
         .satisfies("instruments", |instruments: Vec<serde_json::Value>| {
             !instruments.iter().any(|item| item["id"] == json!(non_streaming.id))
+        });
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn chart_page_resolves_symbol_and_instrument_id_query_params(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let sol = Instrument::query()
+        .filter(Instrument::ticker.eq("SOLUSDT"))
+        .first_or_fail()
+        .await?;
+    let non_streaming = Instrument::factory().binance().create().await?;
+    let inactive = Instrument::factory().binance().inactive().create().await?;
+
+    // Exact uppercase symbol match against streaming instrument without duplication.
+    app.get("/chart?symbol=SOLUSDT")
+        .acting_as(&user)
+        .await
+        .assert_status(200)
+        .assert_inertia()
+        .component("Chart/Index")
+        .equals("initial_instrument_id", sol.id)
+        .satisfies("instruments", |instruments: Vec<serde_json::Value>| {
+            instruments.iter().filter(|item| item["id"] == json!(sol.id)).count() == 1
+        });
+
+    // Case-insensitive and trimmed symbol lookup.
+    app.get("/chart?symbol=%20solusdt%20")
+        .acting_as(&user)
+        .await
+        .assert_status(200)
+        .assert_inertia()
+        .component("Chart/Index")
+        .equals("initial_instrument_id", sol.id);
+
+    // Non-streaming active instrument selected via instrument_id is appended to instruments prop.
+    app.get(format!("/chart?instrument_id={}", non_streaming.id))
+        .acting_as(&user)
+        .await
+        .assert_status(200)
+        .assert_inertia()
+        .component("Chart/Index")
+        .equals("initial_instrument_id", non_streaming.id)
+        .satisfies("instruments", |instruments: Vec<serde_json::Value>| {
+            instruments.iter().any(|item| item["id"] == json!(non_streaming.id))
+        });
+
+    // Non-streaming active instrument selected via lowercase symbol is appended to instruments prop.
+    app.get(format!("/chart?symbol={}", non_streaming.ticker.to_ascii_lowercase()))
+        .acting_as(&user)
+        .await
+        .assert_status(200)
+        .assert_inertia()
+        .component("Chart/Index")
+        .equals("initial_instrument_id", non_streaming.id)
+        .satisfies("instruments", |instruments: Vec<serde_json::Value>| {
+            instruments.iter().any(|item| item["id"] == json!(non_streaming.id))
+        });
+
+    // Explicit instrument_id takes precedence over symbol.
+    app.get(format!("/chart?instrument_id={}&symbol=SOLUSDT", non_streaming.id))
+        .acting_as(&user)
+        .await
+        .assert_status(200)
+        .assert_inertia()
+        .component("Chart/Index")
+        .equals("initial_instrument_id", non_streaming.id);
+
+    // Malformed instrument_id is dropped leniently and falls back to symbol.
+    app.get("/chart?instrument_id=abc&symbol=solusdt")
+        .acting_as(&user)
+        .await
+        .assert_status(200)
+        .assert_inertia()
+        .component("Chart/Index")
+        .equals("initial_instrument_id", sol.id);
+
+    // Inactive instrument IDs and tickers do not resolve or leak into instruments prop.
+    app.get(format!("/chart?instrument_id={}", inactive.id))
+        .acting_as(&user)
+        .await
+        .assert_status(200)
+        .assert_inertia()
+        .component("Chart/Index")
+        .equals("initial_instrument_id", serde_json::Value::Null)
+        .satisfies("instruments", |instruments: Vec<serde_json::Value>| {
+            !instruments.iter().any(|item| item["id"] == json!(inactive.id))
+        });
+
+    app.get(format!("/chart?symbol={}", inactive.ticker))
+        .acting_as(&user)
+        .await
+        .assert_status(200)
+        .assert_inertia()
+        .component("Chart/Index")
+        .equals("initial_instrument_id", serde_json::Value::Null)
+        .satisfies("instruments", |instruments: Vec<serde_json::Value>| {
+            !instruments.iter().any(|item| item["id"] == json!(inactive.id))
         });
 
     Ok(())
@@ -1069,6 +1171,396 @@ async fn candles_respects_onboard_date_and_rate_limit_weight_cooldown() -> larav
         // Second request during cooldown skips upstream REST call completely.
         let second = load_bars(&dto_blocked, ChartTimeframe::D1, Some(base_day + 86_400), 1).await?;
         assert!(second.is_empty());
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    server.verify().await;
+    Ok(())
+}
+
+async fn clear_instrument_sync_redis_keys() -> laravel::Result<()> {
+    let mut conn = redis::default_connection()?;
+    for key in [
+        BINANCE_SYNCED_MARKER_KEY,
+        BINANCE_MISS_SYNC_COOLDOWN_KEY,
+        BINANCE_SYNC_LOCK_KEY,
+    ] {
+        let _: usize = conn.del(key).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn instruments_all_lazy_syncs_from_binance_exchange_info_and_preserves_streaming_flags() -> laravel::Result<()> {
+    let server = MockServer::start().await;
+    let exchange_info_payload = json!({
+        "symbols": [
+            {
+                "symbol": "BTCUSDT",
+                "contractType": "PERPETUAL",
+                "status": "TRADING",
+                "onboardDate": 1591256400000_i64,
+                "baseAsset": "BTC",
+                "quoteAsset": "USDT",
+                "pricePrecision": 2,
+                "quantityPrecision": 3,
+                "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.10"},
+                    {"filterType": "LOT_SIZE", "stepSize": "0.001"}
+                ]
+            },
+            {
+                "symbol": "WIFUSDT",
+                "contractType": "PERPETUAL",
+                "status": "TRADING",
+                "onboardDate": 1705000000000_i64,
+                "baseAsset": "WIF",
+                "quoteAsset": "USDT",
+                "pricePrecision": 4,
+                "quantityPrecision": 1,
+                "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.0001"},
+                    {"filterType": "LOT_SIZE", "stepSize": "0.1"}
+                ]
+            },
+            {
+                "symbol": "OLDSETTLEUSDT",
+                "contractType": "PERPETUAL",
+                "status": "SETTLING",
+                "baseAsset": "OLDSETTLE",
+                "quoteAsset": "USDT"
+            },
+            {
+                "symbol": "BTCUSDT_260626",
+                "contractType": "CURRENT_QUARTER",
+                "status": "TRADING",
+                "baseAsset": "BTC",
+                "quoteAsset": "USDT"
+            }
+        ]
+    });
+
+    Mock::given(method("GET"))
+        .and(path("/fapi/v1/exchangeInfo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(exchange_info_payload))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let app = app::testing::configure()
+        .with_env("BINANCE_FAPI_URL", server.uri())
+        .create();
+
+    app.scope(async || {
+        clear_instrument_sync_redis_keys().await?;
+
+        let user = User::factory().create().await?;
+        let btc_before = Instrument::query()
+            .filter(Instrument::ticker.eq("BTCUSDT"))
+            .first_or_fail()
+            .await?;
+        assert!(btc_before.is_streaming);
+
+        // First call with all=true & missing synced marker triggers 1 Binance exchangeInfo request.
+        let res = app
+            .get("/api/v1/instruments?all=true&q=WIF")
+            .acting_as(&user)
+            .await;
+        res.assert_ok()
+            .assert_json_path("success", true)
+            .assert_json_path("data.instruments.0.ticker", "WIFUSDT")
+            .assert_json_path("data.instruments.0.is_streaming", false)
+            .assert_json_path("data.instruments.0.is_active", true);
+
+        let body: serde_json::Value = serde_json::from_str(&res.text()).expect("json");
+        let instruments = body["data"]["instruments"].as_array().expect("instruments");
+        assert_eq!(instruments.len(), 1);
+        assert_eq!(
+            dec(instruments[0]["tick_size"].as_str().expect("tick_size")),
+            dec("0.0001")
+        );
+
+        // Verify DB state: WIFUSDT synced non-streaming, SETTLING/QUARTER ignored, BTCUSDT preserved.
+        let wif = Instrument::query()
+            .filter(Instrument::ticker.eq("WIFUSDT"))
+            .first_or_fail()
+            .await?;
+        assert!(!wif.is_streaming);
+        assert!(wif.is_active);
+        assert_eq!(wif.name, "WIF Perpetual");
+
+        assert!(
+            Instrument::query()
+                .filter(Instrument::ticker.eq("OLDSETTLEUSDT"))
+                .first()
+                .await?
+                .is_none()
+        );
+        assert!(
+            Instrument::query()
+                .filter(Instrument::ticker.eq("BTCUSDT_260626"))
+                .first()
+                .await?
+                .is_none()
+        );
+
+        let btc_after = Instrument::find_or_fail(btc_before.id).await?;
+        assert!(btc_after.is_streaming, "BTCUSDT streaming flag must stay true");
+        assert_eq!(btc_after.name, btc_before.name);
+
+        let ttl: i64 = redis::default_connection()?
+            .command("TTL")
+            .arg(BINANCE_SYNCED_MARKER_KEY)
+            .await?;
+        assert!(ttl > 0 && ttl <= 86_400, "unexpected synced marker ttl: {ttl}");
+
+        // Second call hits Redis synced marker and triggers 0 additional mock calls.
+        let res2 = app
+            .get("/api/v1/instruments?all=true&q=WIF")
+            .acting_as(&user)
+            .await;
+        res2.assert_ok()
+            .assert_json_path("data.instruments.0.ticker", "WIFUSDT");
+
+        clear_instrument_sync_redis_keys().await?;
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    server.verify().await;
+
+    // Phase 2: miss-sync on search miss (guarded by 5m cooldown) + graceful 500 fallback.
+    let miss_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/fapi/v1/exchangeInfo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "symbols": [{
+                "symbol": "BONKUSDT",
+                "contractType": "PERPETUAL",
+                "status": "TRADING",
+                "baseAsset": "BONK",
+                "quoteAsset": "USDT",
+                "pricePrecision": 6,
+                "quantityPrecision": 0
+            }]
+        })))
+        .expect(1)
+        .mount(&miss_server)
+        .await;
+
+    let miss_app = app::testing::configure()
+        .with_env("BINANCE_FAPI_URL", miss_server.uri())
+        .create();
+
+    miss_app
+        .scope(async || {
+            clear_instrument_sync_redis_keys().await?;
+            let conn = redis::default_connection()?;
+            let _: () = conn
+                .command("SET")
+                .arg(BINANCE_SYNCED_MARKER_KEY)
+                .arg("1")
+                .arg("EX")
+                .arg(3600_u64)
+                .await?;
+
+            let user = User::factory().create().await?;
+
+            // Search miss when synced marker is present triggers 1 miss-sync and returns BONKUSDT.
+            let miss_res = miss_app
+                .get("/api/v1/instruments?all=true&q=BONK")
+                .acting_as(&user)
+                .await;
+            miss_res
+                .assert_ok()
+                .assert_json_path("data.instruments.0.ticker", "BONKUSDT");
+
+            // Immediate second miss hits 5m miss_sync cooldown and makes 0 extra HTTP requests.
+            let cooled_res = miss_app
+                .get("/api/v1/instruments?all=true&q=NOTREALCOIN")
+                .acting_as(&user)
+                .await;
+            cooled_res.assert_ok();
+            let cooled_body: serde_json::Value = serde_json::from_str(&cooled_res.text()).expect("json");
+            assert!(
+                cooled_body["data"]["instruments"]
+                    .as_array()
+                    .expect("instruments")
+                    .is_empty()
+            );
+
+            clear_instrument_sync_redis_keys().await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+
+    miss_server.verify().await;
+
+    let err_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/fapi/v1/exchangeInfo"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("upstream error"))
+        .expect(1)
+        .mount(&err_server)
+        .await;
+
+    let err_app = app::testing::configure()
+        .with_env("BINANCE_FAPI_URL", err_server.uri())
+        .create();
+
+    err_app
+        .scope(async || {
+            clear_instrument_sync_redis_keys().await?;
+            let user = User::factory().create().await?;
+
+            // Binance 500 must degrade gracefully to local DB without returning 500 to client.
+            let fallback_res = err_app
+                .get("/api/v1/instruments?all=true&q=BTC")
+                .acting_as(&user)
+                .await;
+            fallback_res
+                .assert_ok()
+                .assert_json_path("success", true)
+                .assert_json_path("data.instruments.0.ticker", "BTCUSDT");
+
+            clear_instrument_sync_redis_keys().await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+
+    err_server.verify().await;
+
+    // Phase 4: single-flight Redis lock deduplicates concurrent cold-start lazy syncs.
+    let sf_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/fapi/v1/exchangeInfo"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(250))
+                .set_body_json(json!({
+                    "symbols": [{
+                        "symbol": "SUIUSDT",
+                        "contractType": "PERPETUAL",
+                        "status": "TRADING",
+                        "baseAsset": "SUI",
+                        "quoteAsset": "USDT",
+                        "pricePrecision": 4,
+                        "quantityPrecision": 1
+                    }]
+                })),
+        )
+        .expect(1)
+        .mount(&sf_server)
+        .await;
+
+    let sf_app = app::testing::configure()
+        .with_env("BINANCE_FAPI_URL", sf_server.uri())
+        .create();
+
+    sf_app
+        .scope(async || {
+            clear_instrument_sync_redis_keys().await?;
+
+            let (res_a, res_b) = tokio::join!(
+                app::actions::instruments::list_instruments(Some("SUI"), true),
+                app::actions::instruments::list_instruments(Some("SUI"), true),
+            );
+            let rows_a = res_a?;
+            let rows_b = res_b?;
+            assert_eq!(rows_a.len(), 1);
+            assert_eq!(rows_b.len(), 1);
+            assert_eq!(rows_a[0].ticker, "SUIUSDT");
+            assert_eq!(rows_b[0].ticker, "SUIUSDT");
+
+            clear_instrument_sync_redis_keys().await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+
+    sf_server.verify().await;
+
+    // Phase 5: /chart?symbol=<unknown_lower> lazy-syncs Binance symbols on miss and passes initial_instrument_id.
+    let chart_sync_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/fapi/v1/exchangeInfo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "symbols": [{
+                "symbol": "APTUSDT",
+                "contractType": "PERPETUAL",
+                "status": "TRADING",
+                "baseAsset": "APT",
+                "quoteAsset": "USDT",
+                "pricePrecision": 3,
+                "quantityPrecision": 1
+            }]
+        })))
+        .expect(1)
+        .mount(&chart_sync_server)
+        .await;
+
+    let chart_sync_app = app::testing::configure()
+        .with_env("BINANCE_FAPI_URL", chart_sync_server.uri())
+        .create();
+
+    chart_sync_app
+        .scope(async || {
+            clear_instrument_sync_redis_keys().await?;
+            let user = User::factory().create().await?;
+
+            let res = chart_sync_app
+                .get("/chart?symbol=aptusdt")
+                .acting_as(&user)
+                .await;
+            let apt = Instrument::query()
+                .filter(Instrument::ticker.eq("APTUSDT"))
+                .first_or_fail()
+                .await?;
+
+            res.assert_status(200)
+                .assert_inertia()
+                .component("Chart/Index")
+                .equals("initial_instrument_id", apt.id)
+                .satisfies("instruments", |instruments: Vec<serde_json::Value>| {
+                    instruments.iter().any(|item| item["id"] == json!(apt.id))
+                });
+
+            clear_instrument_sync_redis_keys().await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+
+    chart_sync_server.verify().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn instruments_default_without_all_does_not_trigger_sync() -> laravel::Result<()> {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/fapi/v1/exchangeInfo"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let app = app::testing::configure()
+        .with_env("BINANCE_FAPI_URL", server.uri())
+        .create();
+
+    app.scope(async || {
+        let user = User::factory().create().await?;
+        let non_streaming = Instrument::factory().binance().create().await?;
+
+        let res = app.get("/api/v1/instruments").acting_as(&user).await;
+        res.assert_ok().assert_json_path("success", true);
+
+        let body: serde_json::Value = serde_json::from_str(&res.text()).expect("json");
+        let list = body["data"]["instruments"].as_array().expect("instruments");
+        assert!(!list.is_empty());
+        assert!(list.iter().all(|item| item["is_streaming"] == json!(true)));
+        assert!(list.iter().all(|item| item["id"] != json!(non_streaming.id)));
 
         Ok::<_, laravel::Error>(())
     })

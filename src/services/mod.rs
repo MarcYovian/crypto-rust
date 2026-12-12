@@ -5,6 +5,7 @@ pub mod deviation;
 pub mod kline_aggregator;
 pub mod position_sizer;
 pub mod price_alert_evaluator;
+pub mod redis_lock;
 pub mod redis_risk;
 pub mod signal_parser;
 pub mod telegram;

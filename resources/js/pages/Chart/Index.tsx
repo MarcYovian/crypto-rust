@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Head } from '@inertiajs/react';
+import { Head, usePage } from '@inertiajs/react';
 import { AlertCircleIcon, BellIcon, CheckCircleIcon, CloseIcon } from '@/components/Icons';
 import AlertModal from '@/components/chart/AlertModal';
 import type { AlertFormPayload } from '@/components/chart/AlertModal';
@@ -43,6 +43,7 @@ import type {
 interface ChartPageProps {
     instruments?: InstrumentDto[];
     layouts?: ChartLayoutDto[];
+    initial_instrument_id?: number | null;
 }
 
 interface WsCandleMessage {
@@ -148,19 +149,94 @@ function playAlertChime(): void {
     }
 }
 
-export default function ChartIndex({ instruments = [], layouts: initialLayouts = [] }: ChartPageProps) {
+function resolveInstrumentFromQuery(
+    findInstrument: (predicate: (item: InstrumentDto) => boolean) => InstrumentDto | undefined,
+): InstrumentDto | undefined {
+    if (typeof window === 'undefined') {
+        return undefined;
+    }
+
+    const params = new URLSearchParams(window.location.search);
+    const instrumentIdParam = params.get('instrument_id');
+    if (instrumentIdParam !== null) {
+        const trimmedId = instrumentIdParam.trim();
+        const parsedId = Number.parseInt(trimmedId, 10);
+        if (Number.isInteger(parsedId) && String(parsedId) === trimmedId) {
+            const matchById = findInstrument((item) => item.id === parsedId);
+            if (matchById) {
+                return matchById;
+            }
+        }
+    }
+
+    const symbolParam = params.get('symbol');
+    if (symbolParam !== null && symbolParam.trim().length > 0) {
+        const normalizedSymbol = symbolParam.trim().toUpperCase();
+        return findInstrument((item) => item.ticker.toUpperCase() === normalizedSymbol);
+    }
+
+    return undefined;
+}
+
+export default function ChartIndex({
+    instruments = [],
+    layouts: initialLayouts = [],
+    initial_instrument_id = null,
+}: ChartPageProps) {
+    const { url } = usePage();
     const firstLayout = initialLayouts[0] ?? null;
-    const defaultInstrument =
-        (firstLayout ? instruments.find((i) => i.id === firstLayout.instrument_id) : undefined) ??
-        instruments[0] ??
-        null;
+    const defaultInstrument = useMemo(() => {
+        if (initial_instrument_id != null) {
+            const propMatch = instruments.find((i) => i.id === initial_instrument_id);
+            if (propMatch) {
+                return propMatch;
+            }
+        }
+
+        const queryMatch = resolveInstrumentFromQuery((predicate) => instruments.find(predicate));
+        if (queryMatch) {
+            return queryMatch;
+        }
+
+        if (firstLayout) {
+            const layoutMatch = instruments.find((i) => i.id === firstLayout.instrument_id);
+            if (layoutMatch) {
+                return layoutMatch;
+            }
+        }
+
+        return instruments[0] ?? null;
+    }, [instruments, initial_instrument_id, firstLayout]);
 
     const [allInstruments, setAllInstruments] = useState<InstrumentDto[]>(instruments);
+    const allInstrumentsRef = useRef<InstrumentDto[]>(allInstruments);
+    allInstrumentsRef.current = allInstruments;
+
     const [savedLayouts, setSavedLayouts] = useState<ChartLayoutDto[]>(initialLayouts);
     const [activeLayoutId, setActiveLayoutId] = useState<string | null>(firstLayout?.id ?? null);
     const [layoutName, setLayoutName] = useState<string>(firstLayout?.name ?? 'Default Workspace');
 
     const [selectedInstrument, setSelectedInstrument] = useState<InstrumentDto | null>(defaultInstrument);
+    const isInitialMountRef = useRef(true);
+
+    useEffect(() => {
+        if (isInitialMountRef.current) {
+            isInitialMountRef.current = false;
+            return;
+        }
+
+        const findInPool = (predicate: (item: InstrumentDto) => boolean) =>
+            instruments.find(predicate) ?? allInstrumentsRef.current.find(predicate);
+
+        const propMatch =
+            initial_instrument_id != null ? findInPool((item) => item.id === initial_instrument_id) : undefined;
+        const queryMatch = resolveInstrumentFromQuery(findInPool);
+        const nextInstrument = propMatch ?? queryMatch;
+
+        if (nextInstrument) {
+            setSelectedInstrument((prev) => (prev?.id === nextInstrument.id ? prev : nextInstrument));
+        }
+    }, [initial_instrument_id, url, instruments]);
     const [timeframe, setTimeframe] = useState<ChartTimeframe>(firstLayout?.timeframe ?? '1h');
     const [indicators, setIndicators] = useState<LayoutIndicatorItem[]>(() =>
         firstLayout ? toLayoutIndicatorItems(firstLayout.indicators) : [],
@@ -1540,6 +1616,7 @@ export default function ChartIndex({ instruments = [], layouts: initialLayouts =
                 open={symbolModalOpen}
                 initialInstruments={allInstruments}
                 selectedInstrumentId={selectedInstrument?.id ?? null}
+                includeAll={true}
                 onClose={() => setSymbolModalOpen(false)}
                 onSelect={(inst) => setSelectedInstrument(inst)}
             />

@@ -43,38 +43,7 @@ pub async fn claim_autopilot_trigger(trade_id: Uuid, trigger_key: &str, ttl_secs
     Ok(reply.is_some())
 }
 
-pub async fn acquire_lock(key: &str, ttl_secs: u64) -> laravel::Result<Option<String>> {
-    let token = laravel::str::uuid().to_string();
-    let conn = redis::default_connection()?;
-    let reply: Option<String> = conn
-        .command("SET")
-        .arg(key)
-        .arg(&token)
-        .arg("NX")
-        .arg("EX")
-        .arg(ttl_secs.max(1))
-        .await?;
-
-    if reply.is_some() { Ok(Some(token)) } else { Ok(None) }
-}
-
-pub async fn release_lock(key: &str, token: &str) -> laravel::Result<bool> {
-    let deleted: i64 = redis::default_connection()?
-        .eval(
-            r#"
-            if redis.call("get", KEYS[1]) == ARGV[1] then
-                return redis.call("del", KEYS[1])
-            else
-                return 0
-            end
-            "#,
-        )
-        .key(key)
-        .arg(token)
-        .await?;
-
-    Ok(deleted > 0)
-}
+pub use crate::services::redis_lock::{acquire_lock, release_lock};
 
 pub async fn record_loss(exchange_account_id: Uuid, loss_usdt: &Decimal) -> laravel::Result<Decimal> {
     if *loss_usdt <= Decimal::from(0) {
