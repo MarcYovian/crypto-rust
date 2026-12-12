@@ -24,6 +24,8 @@ const HYDRATION_LOCK_WAIT_INTERVAL: Duration = Duration::from_millis(200);
 const FAST_PATH_CACHE_TTL_SECS: u64 = 15;
 const HYDRATED_MARKER_TTL_SECS: u64 = 10;
 const MAX_1M_HYDRATION_REQUESTS: usize = 3;
+const MIN_DB_EPOCH_SECS: i64 = -62_135_596_800;
+const MAX_DB_EPOCH_SECS: i64 = 253_402_300_799;
 
 #[derive(Debug, db::FromRow)]
 struct CandleRow {
@@ -90,6 +92,7 @@ async fn query_db_bars(
     limit: i64,
     now_secs: i64,
 ) -> laravel::Result<Vec<CandleBar>> {
+    let to = to.map(|ts| ts.clamp(MIN_DB_EPOCH_SECS, MAX_DB_EPOCH_SECS));
     let rows = match tf {
         ChartTimeframe::M1 => load_1m(instrument_id, to, limit).await?,
         ChartTimeframe::M3 => load_3m(instrument_id, to, limit).await?,
@@ -120,12 +123,12 @@ async fn hydrate_bars_with_single_flight(
 ) -> laravel::Result<Vec<CandleBar>> {
     let end_secs = to.unwrap_or(now_secs);
     let end_ms = match to {
-        Some(ts) => ts * 1_000 - 1,
-        None => now_secs * 1_000,
+        Some(ts) => ts.saturating_mul(1_000).saturating_sub(1),
+        None => now_secs.saturating_mul(1_000),
     };
     let window_secs = limit.saturating_mul(tf.seconds());
     let start_secs = tf.bucket_start(end_secs.saturating_sub(window_secs));
-    let mut start_ms = start_secs * 1_000;
+    let mut start_ms = start_secs.saturating_mul(1_000);
     if let Some(onboard) = instrument.onboard_date {
         start_ms = start_ms.max(onboard.as_millisecond());
     }
@@ -133,7 +136,7 @@ async fn hydrate_bars_with_single_flight(
         return Ok(current_bars);
     }
 
-    let total_minutes = (((end_ms - start_ms) / 60_000) + 1).max(1) as usize;
+    let total_minutes = ((end_ms.saturating_sub(start_ms) / 60_000).saturating_add(1)).max(1) as usize;
     let est_1m_reqs = total_minutes.div_ceil(KLINES_PAGE_LIMIT);
     let hydrate_1m = tf == ChartTimeframe::M1
         || (tf.seconds() < ChartTimeframe::H1.seconds() && est_1m_reqs <= MAX_1M_HYDRATION_REQUESTS);
@@ -239,11 +242,7 @@ async fn execute_hydration_fetch(
     if hydrate_1m {
         let mut cursor_start_ms = start_ms;
         let mut fetched_closed = Vec::new();
-        let max_pages = if tf == ChartTimeframe::M1 {
-            usize::MAX
-        } else {
-            MAX_1M_HYDRATION_REQUESTS
-        };
+        let max_pages = MAX_1M_HYDRATION_REQUESTS;
 
         for _ in 0..max_pages {
             if cursor_start_ms > end_ms {

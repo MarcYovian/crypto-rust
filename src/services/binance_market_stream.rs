@@ -860,11 +860,7 @@ struct ShardAdmitCtx<'a> {
     http_client: &'a reqwest::Client,
 }
 
-async fn admit_new_instruments(
-    candidates: Vec<ActiveInstrument>,
-    queue_ws_subscribe: bool,
-    ctx: ShardAdmitCtx<'_>,
-) {
+async fn admit_new_instruments(candidates: Vec<ActiveInstrument>, queue_ws_subscribe: bool, ctx: ShardAdmitCtx<'_>) {
     if candidates.is_empty() {
         return;
     }
@@ -905,7 +901,8 @@ async fn admit_new_instruments(
     let now = laravel::now();
 
     for inst in accepted {
-        ctx.instrument_by_ticker.insert(inst.ticker.to_ascii_uppercase(), inst.id);
+        ctx.instrument_by_ticker
+            .insert(inst.ticker.to_ascii_uppercase(), inst.id);
         ctx.shard_ids.push(inst.id);
         ctx.aggregators.entry(inst.id).or_default();
 
@@ -918,7 +915,8 @@ async fn admit_new_instruments(
 
         let client = ctx.http_client.clone();
         let done_tx = ctx.backfill_done_tx.clone();
-        let start_ms = compute_recent_backfill_start_ms(now.clone(), inst.onboard_date, max_epochs.get(&inst.id).copied());
+        let start_ms =
+            compute_recent_backfill_start_ms(now.clone(), inst.onboard_date, max_epochs.get(&inst.id).copied());
         let bg_inst = inst.clone();
         ctx.shard.push(inst);
 
@@ -935,10 +933,7 @@ async fn admit_new_instruments(
     }
 }
 
-async fn refresh_instrument_after_backfill(
-    inst: &ActiveInstrument,
-    aggregators: &mut HashMap<i32, MultiTfAggregator>,
-) {
+async fn refresh_instrument_after_backfill(inst: &ActiveInstrument, aggregators: &mut HashMap<i32, MultiTfAggregator>) {
     match warmup_aggregators(std::slice::from_ref(inst)).await {
         Ok(mut warmed) => {
             if let Some(mut fresh_agg) = warmed.remove(&inst.id) {
@@ -1531,7 +1526,7 @@ async fn record_binance_weight_cooldown(klines_url: &str, secs: u64) {
     let key = binance_weight_cooldown_key(klines_url);
     let result: laravel::Result<()> = match redis::default_connection() {
         Ok(conn) => conn.command("SET").arg(&key).arg("1").arg("EX").arg(secs.max(1)).await,
-        Err(err) => Err(err.into()),
+        Err(err) => Err(err),
     };
     if let Err(err) = result {
         tracing::warn!(error = %err, "Failed recording Binance weight cooldown in Redis");
@@ -1571,10 +1566,7 @@ pub(crate) async fn fetch_klines_with_options(
 ) -> laravel::Result<Vec<Vec<serde_json::Value>>> {
     let mut attempt = 0_u32;
 
-    let mut params = vec![
-        ("symbol", ticker.to_string()),
-        ("interval", interval.to_string()),
-    ];
+    let mut params = vec![("symbol", ticker.to_string()), ("interval", interval.to_string())];
     if let Some(start) = start_ms {
         params.push(("startTime", start.to_string()));
     }
@@ -1584,12 +1576,7 @@ pub(crate) async fn fetch_klines_with_options(
     params.push(("limit", limit.clamp(1, KLINES_PAGE_LIMIT).to_string()));
 
     loop {
-        let resp = client
-            .get(klines_url)
-            .query(&params)
-            .send()
-            .await
-            .map_err(err_msg)?;
+        let resp = client.get(klines_url).query(&params).send().await.map_err(err_msg)?;
 
         if let Some(weight_val) = resp
             .headers()
@@ -2045,10 +2032,7 @@ mod tests {
 
         // Stale MAX(time) older than 24h -> capped at 24h ago
         let stale_max = now.minus(10.days()).timestamp().as_second();
-        assert_eq!(
-            compute_recent_backfill_start_ms(now, None, Some(stale_max)),
-            day_ago_ms
-        );
+        assert_eq!(compute_recent_backfill_start_ms(now, None, Some(stale_max)), day_ago_ms);
     }
 
     #[test]

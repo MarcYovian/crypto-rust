@@ -1,8 +1,13 @@
 use app::config::services::Telegram as TelegramConfig;
-use app::models::{TradeEvent, User, UserTelegramIdentity, UserTelegramIdentityPolicy, UserTradingProfile};
+use app::jobs::ProcessTelegramUpdate;
+use app::models::{
+    ExchangeAccount, ExchangeCredentialSecret, TradeEvent, User, UserTelegramIdentity, UserTelegramIdentityPolicy,
+    UserTradingProfile,
+};
 use app::services::telegram as telegram_service;
 use app::testing::TEST_TELEGRAM_WEBHOOK_SECRET;
 use laravel::auth::Access;
+use laravel::db;
 use laravel::redis;
 use laravel::testing::prelude::*;
 use rand::RngCore;
@@ -450,6 +455,171 @@ async fn testing_mode_disables_bot_token_and_send_message_is_noop(app: Applicati
     );
 
     telegram_service::send_message(123_456_789, "test no-op message").await?;
+
+    Ok(())
+}
+
+#[derive(Debug, db::FromRow)]
+struct QueuedJobRow {
+    id: i64,
+    payload: String,
+}
+
+#[tokio::test]
+async fn webhook_seals_onboarding_api_key_and_secret_in_database_queue() -> laravel::Result<()> {
+    let app = app::testing::configure()
+        .with_env("QUEUE_CONNECTION", "database")
+        .create();
+
+    app.scope(async || {
+        let user = User::factory().create().await?;
+        UserTradingProfile::factory()
+            .for_(UserTradingProfile::user, &user)
+            .create()
+            .await?;
+        let tg_user_id = unique_tg_id();
+        let chat_id = tg_user_id + 100;
+        UserTelegramIdentity::factory()
+            .for_(UserTelegramIdentity::user, &user)
+            .state(move |identity, _| identity.telegram_user_id(tg_user_id).telegram_chat_id(chat_id))
+            .create()
+            .await?;
+
+        let api_key_plain = "BINANCE_PLAIN_API_KEY_TEST_987654";
+        let api_secret_plain = "BINANCE_PLAIN_API_SECRET_TEST_123456";
+
+        // Step 1: start onboarding wizard
+        app.post("/api/v1/webhooks/telegram")
+            .header("x-telegram-bot-api-secret-token", TEST_TELEGRAM_WEBHOOK_SECRET)
+            .json(telegram_message_payload(
+                unique_update_id(),
+                tg_user_id,
+                chat_id,
+                Some("onboard_tester"),
+                Some("Onboard"),
+                "🔑 Setup Exchange API",
+            ))
+            .await
+            .assert_status(200)
+            .assert_json_path("data.status", "QUEUED");
+
+        let rows = db::query!("SELECT id, payload::text AS payload FROM jobs ORDER BY id ASC")
+            .select_as::<QueuedJobRow>()
+            .await?;
+        assert_eq!(rows.len(), 1);
+        let setup_payload: serde_json::Value = serde_json::from_str(&rows[0].payload)?;
+        let setup_sealed = setup_payload["data"]["sealed_update"]
+            .as_str()
+            .expect("sealed_update string")
+            .to_owned();
+        app.job(ProcessTelegramUpdate {
+            sealed_update: setup_sealed,
+        })
+        .await
+        .assert_succeeded();
+        let setup_id = rows[0].id;
+        db::query!("DELETE FROM jobs WHERE id = {setup_id}").delete().await?;
+
+        // Step 2: submit API key -> must not land in plaintext in `jobs`
+        app.post("/api/v1/webhooks/telegram")
+            .header("x-telegram-bot-api-secret-token", TEST_TELEGRAM_WEBHOOK_SECRET)
+            .json(telegram_message_payload(
+                unique_update_id(),
+                tg_user_id,
+                chat_id,
+                Some("onboard_tester"),
+                Some("Onboard"),
+                api_key_plain,
+            ))
+            .await
+            .assert_status(200)
+            .assert_json_path("data.status", "QUEUED");
+
+        let key_rows = db::query!("SELECT id, payload::text AS payload FROM jobs ORDER BY id ASC")
+            .select_as::<QueuedJobRow>()
+            .await?;
+        assert_eq!(key_rows.len(), 1);
+        assert!(
+            !key_rows[0].payload.contains(api_key_plain),
+            "plaintext api_key must never appear in jobs.payload"
+        );
+        let key_payload: serde_json::Value = serde_json::from_str(&key_rows[0].payload)?;
+        let key_sealed = key_payload["data"]["sealed_update"]
+            .as_str()
+            .expect("sealed_update string")
+            .to_owned();
+        app.job(ProcessTelegramUpdate {
+            sealed_update: key_sealed,
+        })
+        .await
+        .assert_succeeded();
+        let key_id = key_rows[0].id;
+        db::query!("DELETE FROM jobs WHERE id = {key_id}").delete().await?;
+
+        // Step 3: submit API secret -> must not land in plaintext in `jobs`
+        app.post("/api/v1/webhooks/telegram")
+            .header("x-telegram-bot-api-secret-token", TEST_TELEGRAM_WEBHOOK_SECRET)
+            .json(telegram_message_payload(
+                unique_update_id(),
+                tg_user_id,
+                chat_id,
+                Some("onboard_tester"),
+                Some("Onboard"),
+                api_secret_plain,
+            ))
+            .await
+            .assert_status(200)
+            .assert_json_path("data.status", "QUEUED");
+
+        let secret_rows = db::query!("SELECT id, payload::text AS payload FROM jobs ORDER BY id ASC")
+            .select_as::<QueuedJobRow>()
+            .await?;
+        assert_eq!(secret_rows.len(), 1);
+        assert!(
+            !secret_rows[0].payload.contains(api_secret_plain),
+            "plaintext api_secret must never appear in jobs.payload"
+        );
+        let secret_payload: serde_json::Value = serde_json::from_str(&secret_rows[0].payload)?;
+        let secret_sealed = secret_payload["data"]["sealed_update"]
+            .as_str()
+            .expect("sealed_update string")
+            .to_owned();
+        app.job(ProcessTelegramUpdate {
+            sealed_update: secret_sealed,
+        })
+        .await
+        .assert_succeeded();
+
+        let account = ExchangeAccount::query()
+            .filter(ExchangeAccount::user_id.eq(user.id))
+            .first_or_fail()
+            .await?;
+        let cred = ExchangeCredentialSecret::find_or_fail(account.id).await?;
+        assert_eq!(cred.api_key_masked, "BINA...7654");
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn webhook_rate_limits_above_60_requests_per_minute(app: Application) -> laravel::Result<()> {
+    let tg_id = unique_tg_id();
+    let payload = telegram_message_payload(unique_update_id(), tg_id, tg_id, Some("flood"), Some("Flood"), "ping");
+
+    for _ in 0..60 {
+        app.post("/api/v1/webhooks/telegram")
+            .header("x-telegram-bot-api-secret-token", TEST_TELEGRAM_WEBHOOK_SECRET)
+            .json(payload.clone())
+            .await
+            .assert_status(200);
+    }
+
+    app.post("/api/v1/webhooks/telegram")
+        .header("x-telegram-bot-api-secret-token", TEST_TELEGRAM_WEBHOOK_SECRET)
+        .json(payload)
+        .await
+        .assert_status(429);
 
     Ok(())
 }

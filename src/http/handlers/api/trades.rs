@@ -102,6 +102,13 @@ pub(crate) fn map_execution_error(err: ExecutionError, trace_id: &str) -> larave
             vec![],
             trace_id,
         )),
+        ExecutionError::Risk(RiskActionError::MaxConcurrentTradesReached { active, limit }) => Ok(ApiResponse::error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "MAX_CONCURRENT_TRADES_REACHED",
+            format!("Maximum concurrent active trades limit ({limit}) reached ({active} active)."),
+            vec![],
+            trace_id,
+        )),
         ExecutionError::Risk(RiskActionError::DuplicateResetInProgress) | ExecutionError::DuplicateActionInProgress => {
             Ok(ApiResponse::error(
                 StatusCode::CONFLICT,
@@ -263,6 +270,13 @@ pub(crate) fn map_lifecycle_error(err: LifecycleError, trace_id: &str) -> larave
             StatusCode::FORBIDDEN,
             "BOT_PAUSED",
             "Trading bot is currently paused in your profile settings.",
+            vec![],
+            trace_id,
+        )),
+        LifecycleError::Risk(RiskActionError::MaxConcurrentTradesReached { active, limit }) => Ok(ApiResponse::error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "MAX_CONCURRENT_TRADES_REACHED",
+            format!("Maximum concurrent active trades limit ({limit}) reached ({active} active)."),
             vec![],
             trace_id,
         )),

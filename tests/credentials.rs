@@ -1,5 +1,5 @@
 use app::models::{Exchange, ExchangeAccount, ExchangeAccountPolicy, ExchangeCredentialSecret, User};
-use app::services::crypto_vault::{CryptoVault, EncryptedCredentials};
+use app::services::crypto_vault::{CryptoVault, EncryptedCredentials, VaultError};
 use laravel::auth::Access;
 use laravel::testing::prelude::*;
 
@@ -579,6 +579,91 @@ async fn requires_passphrase_is_enforced_and_exchange_account_factory_works(app:
     assert!(factory_account.is_testnet);
     assert!(factory_account.is_default);
     assert!(!factory_account.can_withdraw);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn credential_creation_rate_limits_repeated_attempts_with_429(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+
+    for _ in 0..5 {
+        app.post("/api/v1/users/credentials")
+            .acting_as(&user)
+            .json(json!({
+                "exchange_code": "UNKNOWN_EXCHANGE",
+                "label": "Throttle Probe",
+                "api_key": "valid_key_123456",
+                "api_secret": "secret-123456",
+            }))
+            .await
+            .assert_status(400);
+    }
+
+    app.post("/api/v1/users/credentials")
+        .acting_as(&user)
+        .json(json!({
+            "exchange_code": "MOCK",
+            "label": "Blocked 6th",
+            "api_key": "valid_key_123456",
+            "api_secret": "secret-123456",
+        }))
+        .await
+        .assert_status(429);
+
+    for _ in 0..5 {
+        app.post("/credentials")
+            .acting_as(&user)
+            .from("/credentials")
+            .form(json!({
+                "exchange_code": "UNKNOWN_EXCHANGE",
+                "label": "Web Throttle Probe",
+                "api_key": "valid_key_123456",
+                "api_secret": "secret-123456",
+            }))
+            .await
+            .assert_status(302);
+    }
+
+    app.post("/credentials")
+        .acting_as(&user)
+        .header("accept", "application/json")
+        .form(json!({
+            "exchange_code": "MOCK",
+            "label": "Blocked Web 6th",
+            "api_key": "valid_key_123456",
+            "api_secret": "secret-123456",
+        }))
+        .await
+        .assert_status(429);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn crypto_vault_fails_closed_when_master_key_missing_or_iterations_too_low() -> laravel::Result<()> {
+    let missing_key_app = app::testing::configure()
+        .with_envs([
+            ("VAULT_MASTER_KEY", ""),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+        ])
+        .create();
+
+    let missing_res = missing_key_app.scope(async || CryptoVault::from_env()).await;
+    assert!(
+        matches!(missing_res, Err(VaultError::MissingMasterKey)),
+        "CryptoVault::from_env must fail closed without APP_KEY or test fallback, got: {missing_res:?}"
+    );
+
+    let low_iter_app = app::testing::configure()
+        .with_env("VAULT_PBKDF2_ITERATIONS", "10000")
+        .create();
+
+    let iter_res = low_iter_app.scope(async || CryptoVault::from_env()).await;
+    assert!(
+        matches!(iter_res, Err(VaultError::InvalidIterations)),
+        "CryptoVault::from_env must reject iterations below DEFAULT_PBKDF2_ITERATIONS outside #[cfg(test)], got: {iter_res:?}"
+    );
 
     Ok(())
 }

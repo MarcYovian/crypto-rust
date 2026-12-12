@@ -113,14 +113,14 @@ async fn api_risk_status_returns_user_accounts_and_filters_cross_tenant(app: App
         .assert_json_path("data.risk_statuses.0.cumulative_loss_pct", "0");
 
     let filtered = app
-        .get(&format!("/api/v1/risk/status?exchange_account_id={}", account1.id))
+        .get(format!("/api/v1/risk/status?exchange_account_id={}", account1.id))
         .acting_as(&user)
         .await;
     filtered
         .assert_status(200)
         .assert_json_path("data.risk_statuses.0.exchange_account_id", account1.id.to_string());
 
-    app.get(&format!("/api/v1/risk/status?exchange_account_id={}", other_account.id))
+    app.get(format!("/api/v1/risk/status?exchange_account_id={}", other_account.id))
         .acting_as(&user)
         .await
         .assert_status(404);
@@ -434,12 +434,12 @@ async fn api_users_audit_logs_returns_only_authenticated_user_events(app: Applic
         .expect("cred2 id")
         .to_owned();
 
-    app.post(&format!("/api/v1/users/credentials/{cred2_id}/default"))
+    app.post(format!("/api/v1/users/credentials/{cred2_id}/default"))
         .acting_as(&user)
         .await
         .assert_status(200);
 
-    app.delete(&format!("/api/v1/users/credentials/{cred1_id}"))
+    app.delete(format!("/api/v1/users/credentials/{cred1_id}"))
         .acting_as(&user)
         .await
         .assert_status(200);

@@ -1,5 +1,5 @@
 use laravel::auth::{Authenticate, RedirectIfAuthenticated};
-use laravel::http::middleware::PreventRequestForgery;
+use laravel::http::middleware::{PreventRequestForgery, Throttle};
 use laravel::prelude::*;
 
 use crate::http::handlers::{
@@ -14,13 +14,17 @@ pub fn routes(route: &mut Router) {
         route.get("/login", auth::show_login);
         route.post("/login", auth::login);
         route.get("/register", auth::show_register);
-        route.post("/register", auth::register);
+        route
+            .post("/register", auth::register)
+            .middleware(Throttle::per_minute(5).bucket("auth-register"));
     });
 
     route.middleware(Authenticate).group(|route| {
         route.get("/dashboard", dashboard::index);
         route.get("/credentials", credentials::index);
-        route.post("/credentials", credentials::store);
+        route
+            .post("/credentials", credentials::store)
+            .middleware(Throttle::per_minute(5).bucket("web-credentials"));
         route.post("/credentials/{id}/default", credentials::set_default);
         route.delete("/credentials/{id}", credentials::destroy);
         route.get("/risk", risk::index);
@@ -28,7 +32,9 @@ pub fn routes(route: &mut Router) {
         route.post("/risk/circuit-breaker-resets", circuit_breaker_resets::store);
         route.get("/profile", profile::index);
         route.put("/profile", profile::update);
-        route.put("/profile/password", profile::update_password);
+        route
+            .put("/profile/password", profile::update_password)
+            .middleware(Throttle::per_minute(5).bucket("profile-password"));
         route.post("/profile/telegram/link-token", profile::create_telegram_link_token);
         route.delete("/profile/telegram", profile::unlink_telegram);
         route.post("/logout", auth::logout);

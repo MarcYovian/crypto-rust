@@ -64,6 +64,13 @@ pub async fn reset_circuit_breaker(
             vec![],
             trace_id.0,
         )),
+        Err(RiskActionError::MaxConcurrentTradesReached { active, limit }) => Ok(ApiResponse::error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "MAX_CONCURRENT_TRADES_REACHED",
+            format!("Maximum concurrent active trades limit ({limit}) reached ({active} active)."),
+            vec![],
+            trace_id.0,
+        )),
         Err(RiskActionError::Laravel(err)) => Err(err),
     }
 }

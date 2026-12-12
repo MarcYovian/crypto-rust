@@ -1,4 +1,5 @@
-use app::models::{User, UserTradingProfile};
+use app::models::{ExchangeAccount, User, UserTradingProfile};
+use app::services::redis_risk;
 use laravel::numeric::Decimal;
 use laravel::testing::prelude::*;
 
@@ -651,6 +652,189 @@ async fn profile_password_rejects_invalid_and_updates_password_for_subsequent_lo
     let updated = User::find_or_fail(user.id).await?;
     let hash = updated.password.as_ref().expect("user should have password hash");
     assert!(laravel::hash::check("ApiPassword789!", hash).await);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn api_session_routes_enforce_csrf_protection_and_accept_valid_xsrf_token(
+    app: Application,
+) -> laravel::Result<()> {
+    let user = User::factory()
+        .create()
+        .email("csrf@example.com")
+        .password("SecretPass123!")
+        .await?;
+    UserTradingProfile::factory()
+        .for_(UserTradingProfile::user, &user)
+        .create()
+        .await?;
+    let account = ExchangeAccount::factory()
+        .for_(ExchangeAccount::user, &user)
+        .default_account()
+        .create()
+        .await?;
+    redis_risk::clear_circuit_breaker_data(account.id).await?;
+
+    let login_res = app
+        .post("/login")
+        .form(json!({
+            "email": "csrf@example.com",
+            "password": "SecretPass123!",
+        }))
+        .await;
+    login_res.assert_redirect_to("/dashboard");
+
+    // Cross-site request with session cookie and NO CSRF header is rejected (419).
+    app.put("/api/v1/users/settings")
+        .with_cookies_from(&login_res)
+        .header("sec-fetch-site", "cross-site")
+        .json(valid_settings_payload())
+        .await
+        .assert_status(419);
+
+    app.post("/api/v1/risk/reset-circuit-breaker")
+        .with_cookies_from(&login_res)
+        .header("sec-fetch-site", "cross-site")
+        .json(json!({
+            "exchange_account_id": account.id,
+            "confirm": true,
+            "reason": "CSRF probe",
+        }))
+        .await
+        .assert_status(419);
+
+    // Mismatched CSRF token is also rejected (419).
+    app.put("/api/v1/users/settings")
+        .with_cookies_from(&login_res)
+        .header("sec-fetch-site", "cross-site")
+        .header("x-csrf-token", "forged-csrf-token")
+        .json(valid_settings_payload())
+        .await
+        .assert_status(419);
+
+    // Valid X-CSRF-TOKEN from session XSRF-TOKEN cookie succeeds even when cross-site.
+    let csrf_token = login_res.cookie("XSRF-TOKEN").expect("XSRF-TOKEN cookie should be set");
+    app.put("/api/v1/users/settings")
+        .with_cookies_from(&login_res)
+        .header("sec-fetch-site", "cross-site")
+        .header("x-csrf-token", &csrf_token)
+        .json(valid_settings_payload())
+        .await
+        .assert_status(200);
+
+    // API group also emits XSRF-TOKEN cookie for JS clients to forward in X-XSRF-TOKEN.
+    let me_res = app.get("/api/v1/users/me").with_cookies_from(&login_res).await;
+    me_res.assert_status(200);
+    let encoded_xsrf_cookie = me_res
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|raw| {
+            let pair = raw.split(';').next()?.trim();
+            pair.strip_prefix("XSRF-TOKEN=").map(str::to_owned)
+        })
+        .expect("API response should set XSRF-TOKEN cookie");
+    let decoded_xsrf_cookie = decode_percent_uri(&encoded_xsrf_cookie);
+
+    app.put("/api/v1/users/settings")
+        .with_cookies_from(&me_res)
+        .header("sec-fetch-site", "cross-site")
+        .header("x-xsrf-token", &decoded_xsrf_cookie)
+        .json(valid_settings_payload())
+        .await
+        .assert_status(200);
+
+    Ok(())
+}
+
+fn decode_percent_uri(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).expect("valid utf8 cookie value")
+}
+
+#[laravel::test]
+async fn password_update_rate_limits_repeated_attempts_with_429(app: Application) -> laravel::Result<()> {
+    let user = User::factory()
+        .create()
+        .email("pwlimit@example.com")
+        .password("OldPassword123!")
+        .await?;
+    UserTradingProfile::factory()
+        .for_(UserTradingProfile::user, &user)
+        .create()
+        .await?;
+
+    let login_res = app
+        .post("/login")
+        .form(json!({
+            "email": "pwlimit@example.com",
+            "password": "OldPassword123!",
+        }))
+        .await;
+    login_res.assert_redirect_to("/dashboard");
+
+    for _ in 0..5 {
+        app.put("/profile/password")
+            .with_cookies_from(&login_res)
+            .from("/profile")
+            .form(json!({
+                "current_password": "WrongPassword123!",
+                "password": "NewPassword456!",
+                "password_confirmation": "NewPassword456!",
+            }))
+            .await
+            .assert_redirect_back_with_errors(&["current_password"]);
+    }
+
+    app.put("/profile/password")
+        .with_cookies_from(&login_res)
+        .header("accept", "application/json")
+        .form(json!({
+            "current_password": "OldPassword123!",
+            "password": "NewPassword456!",
+            "password_confirmation": "NewPassword456!",
+        }))
+        .await
+        .assert_status(429);
+
+    for _ in 0..5 {
+        app.put("/api/v1/users/password")
+            .acting_as(&user)
+            .json(json!({
+                "current_password": "WrongPassword123!",
+                "password": "NewPassword456!",
+                "password_confirmation": "NewPassword456!",
+            }))
+            .await
+            .assert_status(422);
+    }
+
+    app.put("/api/v1/users/password")
+        .acting_as(&user)
+        .json(json!({
+            "current_password": "OldPassword123!",
+            "password": "NewPassword456!",
+            "password_confirmation": "NewPassword456!",
+        }))
+        .await
+        .assert_status(429);
 
     Ok(())
 }

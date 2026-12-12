@@ -406,7 +406,10 @@ pub async fn reconcile_active_trades(registry: &ConnectorRegistry) -> laravel::R
             Ok(()) => reconciled += 1,
             Err(err) => {
                 tracing::warn!(trade_id = %row.id, error = %err, "Reconcile stop re-placement failed; flattening");
-                if let Ok(_) = lifecycle::force_close_trade(row.id, registry, "PROTECTIVE_SL_FAILED").await {
+                if lifecycle::force_close_trade(row.id, registry, "PROTECTIVE_SL_FAILED")
+                    .await
+                    .is_ok()
+                {
                     reconciled += 1;
                 }
             }

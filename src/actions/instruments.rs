@@ -204,8 +204,7 @@ pub async fn sync_binance_usdm_from_url(url: &str) -> laravel::Result<usize> {
     let exchange_id: Option<i16> = db::query!("SELECT id FROM exchanges WHERE code = 'BINANCE_FUTURES' LIMIT 1")
         .scalar()
         .await?;
-    let exchange_id =
-        exchange_id.ok_or_else(|| laravel::Error::msg("BINANCE_FUTURES exchange is not configured"))?;
+    let exchange_id = exchange_id.ok_or_else(|| laravel::Error::msg("BINANCE_FUTURES exchange is not configured"))?;
 
     let client = build_http_client()?;
     let response = client.get(url).send().await.map_err(err_msg)?;

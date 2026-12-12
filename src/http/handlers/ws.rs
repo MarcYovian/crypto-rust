@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use laravel::auth::Authenticated;
+use laravel::axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use laravel::axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use laravel::axum::http::{HeaderMap, Uri, header};
+use laravel::axum::response::IntoResponse;
 use laravel::prelude::*;
 use laravel::redis::{self, Subscription};
 use laravel::task;
@@ -109,7 +112,72 @@ impl CandlePubSubHub {
     }
 }
 
-pub async fn connect(Authenticated(user): Authenticated<User>, ws: WebSocketUpgrade) -> laravel::Result<Response> {
+fn is_allowed_ws_origin(headers: &HeaderMap) -> bool {
+    is_allowed_ws_origin_against(headers, laravel::config().app.url.as_str())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]" || host == "::1"
+}
+
+fn is_allowed_ws_origin_against(headers: &HeaderMap, app_url: &str) -> bool {
+    let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| Uri::try_from(v).ok())
+    else {
+        return false;
+    };
+
+    let Ok(app_uri) = Uri::try_from(app_url) else {
+        return false;
+    };
+
+    match (
+        origin.scheme(),
+        origin.authority(),
+        app_uri.scheme(),
+        app_uri.authority(),
+    ) {
+        (Some(orig_scheme), Some(orig_auth), Some(app_scheme), Some(app_auth)) => {
+            if orig_scheme != app_scheme {
+                return false;
+            }
+            if orig_auth.as_str().eq_ignore_ascii_case(app_auth.as_str()) {
+                return true;
+            }
+            is_loopback_host(orig_auth.host())
+                && is_loopback_host(app_auth.host())
+                && orig_auth.port_u16() == app_auth.port_u16()
+        }
+        _ => false,
+    }
+}
+
+pub async fn connect(
+    Authenticated(user): Authenticated<User>,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> laravel::Result<Response> {
+    if headers.contains_key(header::ORIGIN) && !is_allowed_ws_origin(&headers) {
+        laravel::abort!(403, "Forbidden WebSocket origin.");
+    }
+
+    let ws = match ws {
+        Ok(ws) => ws,
+        Err(rejection @ WebSocketUpgradeRejection::ConnectionNotUpgradable(_)) => {
+            if !is_allowed_ws_origin(&headers) {
+                laravel::abort!(403, "Forbidden WebSocket origin.");
+            }
+            return Ok(Response::from_http(rejection.into_response()));
+        }
+        Err(rejection) => return Ok(Response::from_http(rejection.into_response())),
+    };
+
+    if !is_allowed_ws_origin(&headers) {
+        laravel::abort!(403, "Forbidden WebSocket origin.");
+    }
+
     let hub = CandlePubSubHub::global();
     hub.ensure_redis_listener().await?;
 
@@ -340,5 +408,24 @@ mod tests {
             parse_command(r#"{"action":"subscribe","channel":"ticker","symbol":"BTC-USDT"}"#),
             Err("Symbol must be 1 to 32 alphanumeric characters.".to_owned())
         );
+    }
+
+    #[test]
+    fn ws_origin_validation_accepts_matching_app_url_and_rejects_missing_or_mismatched() {
+        let mut headers = HeaderMap::new();
+        assert!(!is_allowed_ws_origin_against(&headers, "https://app.example.com"));
+
+        headers.insert(header::ORIGIN, "https://app.example.com".parse().unwrap());
+        assert!(is_allowed_ws_origin_against(&headers, "https://app.example.com"));
+        assert!(is_allowed_ws_origin_against(&headers, "https://APP.EXAMPLE.COM/chart"));
+
+        headers.insert(header::ORIGIN, "http://app.example.com".parse().unwrap());
+        assert!(!is_allowed_ws_origin_against(&headers, "https://app.example.com"));
+
+        headers.insert(header::ORIGIN, "https://evil.example.com".parse().unwrap());
+        assert!(!is_allowed_ws_origin_against(&headers, "https://app.example.com"));
+
+        headers.insert(header::ORIGIN, "null".parse().unwrap());
+        assert!(!is_allowed_ws_origin_against(&headers, "https://app.example.com"));
     }
 }

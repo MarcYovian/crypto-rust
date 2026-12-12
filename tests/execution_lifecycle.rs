@@ -660,3 +660,92 @@ async fn emergency_close_trade_cancels_orders_exits_market_and_records_loss(app:
 
     Ok(())
 }
+
+#[laravel::test]
+async fn max_concurrent_trades_blocks_approval_and_prevents_exchange_orders(app: Application) -> laravel::Result<()> {
+    let setup = setup_pending_trade("MARKET", dec("1000"), "1000", "950", "1050", "1100", "1150").await?;
+    let mut profile = UserTradingProfile::find_or_fail(setup.user.id).await?;
+    update!(profile {
+        max_concurrent_trades: 1,
+    })
+    .await?;
+
+    // Closed trades and another user's OPEN trades must not consume the user's active slot.
+    let other = setup_pending_trade("MARKET", dec("1000"), "1000", "950", "1050", "1100", "1150").await?;
+    let mut other_trade = Trade::find_or_fail(other.trade.id).await?;
+    update!(other_trade { status: "OPEN" }).await?;
+
+    let closed_signal = Signal::factory()
+        .for_(Signal::user, &setup.user)
+        .for_(Signal::instrument, &setup.instrument)
+        .state({
+            let ticker = setup.instrument.ticker.clone();
+            move |s, _| {
+                s.exchange_id(2_i16)
+                    .raw_symbol(ticker.clone())
+                    .entry_target(db_dec("1000"))
+                    .stop_loss(db_dec("950"))
+            }
+        })
+        .create()
+        .await?;
+    let mut closed_trade = Trade::factory()
+        .for_(Trade::user, &setup.user)
+        .for_(Trade::signal, &closed_signal)
+        .for_(Trade::exchange_account, &setup.account)
+        .for_(Trade::instrument, &setup.instrument)
+        .create()
+        .await?;
+    update!(closed_trade { status: "CLOSED" }).await?;
+
+    // One OPEN trade fills the max_concurrent_trades = 1 limit.
+    let active_signal = Signal::factory()
+        .for_(Signal::user, &setup.user)
+        .for_(Signal::instrument, &setup.instrument)
+        .state({
+            let ticker = setup.instrument.ticker.clone();
+            move |s, _| {
+                s.exchange_id(2_i16)
+                    .raw_symbol(ticker.clone())
+                    .entry_target(db_dec("1000"))
+                    .stop_loss(db_dec("950"))
+            }
+        })
+        .create()
+        .await?;
+    let mut active_trade = Trade::factory()
+        .for_(Trade::user, &setup.user)
+        .for_(Trade::signal, &active_signal)
+        .for_(Trade::exchange_account, &setup.account)
+        .for_(Trade::instrument, &setup.instrument)
+        .create()
+        .await?;
+    update!(active_trade { status: "OPEN" }).await?;
+
+    let err = execution::approve_and_execute_trade(&setup.user, setup.trade.id, &setup.registry)
+        .await
+        .expect_err("exceeding max_concurrent_trades must reject approval");
+    assert!(matches!(
+        err,
+        ExecutionError::Risk(RiskActionError::MaxConcurrentTradesReached { active: 1, limit: 1 })
+    ));
+    assert!(
+        setup.mock.placed_orders().is_empty(),
+        "no exchange orders may be placed when concurrent trade limit is reached"
+    );
+
+    // HTTP API approve also returns 422 MAX_CONCURRENT_TRADES_REACHED.
+    app.post(format!("/api/v1/trades/{}/approve", setup.trade.id))
+        .acting_as(&setup.user)
+        .await
+        .assert_status(422)
+        .assert_json_path("success", false)
+        .assert_json_path("error.code", "MAX_CONCURRENT_TRADES_REACHED");
+
+    // Closing the active trade frees the slot so approval succeeds.
+    update!(active_trade { status: "CLOSED" }).await?;
+    let approved = execution::approve_and_execute_trade(&setup.user, setup.trade.id, &setup.registry).await?;
+    assert_eq!(approved.status, "OPEN");
+
+    Ok(())
+}

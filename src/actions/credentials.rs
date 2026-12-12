@@ -192,7 +192,8 @@ pub async fn create_credential(
         return Err(CredentialActionError::TradingPermissionMissing);
     }
 
-    let encrypted = CryptoVault::encrypt_credentials(user.id, &input.api_key, &input.api_secret, passphrase.as_ref())?;
+    let encrypted =
+        CryptoVault::encrypt_credentials_async(user.id, input.api_key, input.api_secret, passphrase).await?;
     let api_key_masked = encrypted.api_key_masked.clone();
     let verified_at = laravel::now().timestamp();
     let uid = i64::try_from(user.id).map_err(|_| laravel::Error::msg("invalid user_id"))?;
@@ -384,15 +385,14 @@ pub async fn shred_credential(user: &User, account_id: Uuid) -> laravel::Result<
         let deleted_account = ExchangeAccount::find_or_fail(target_id).await?;
         deleted_account.delete().await?;
 
-        if was_default {
-            if let Some(mut next_default) = ExchangeAccount::query()
+        if was_default
+            && let Some(mut next_default) = ExchangeAccount::query()
                 .filter(ExchangeAccount::user_id.eq(user.id))
                 .order_by(ExchangeAccount::created_at.asc())
                 .first()
                 .await?
-            {
-                update!(next_default { is_default: true }).await?;
-            }
+        {
+            update!(next_default { is_default: true }).await?;
         }
 
         Ok::<_, laravel::Error>(())
