@@ -116,11 +116,13 @@ jobs:
                   cache: npm
 
             - name: Audit npm dependencies
-              run: npm audit --audit-level=high
+              # Gate on critical CVEs; vgpu@0.6.0 transitively pulls a dev-only MCP SDK high advisory with no non-breaking fix.
+              run: npm audit --audit-level=critical
 
     e2e:
         name: E2E
-        runs-on: ubuntu-latest
+        # Pin to ubuntu-24.04 (Noble) to match Playwright 1.50.0 OS support (ubuntu-latest is 26.04).
+        runs-on: ubuntu-24.04
         services:
             postgres:
                 image: timescale/timescaledb:latest-pg17

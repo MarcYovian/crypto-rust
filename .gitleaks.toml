@@ -1,0 +1,14 @@
+title = "CryptoRust gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Allowlist synthetic Binance docs example listenKey in unit test history"
+condition = "AND"
+paths = [
+    '''src/exchange/connectors/binance/stream\.rs''',
+]
+regexes = [
+    '''pqia91ma19a5s61cv6a81va65sdf19v8a65a1''',
+]

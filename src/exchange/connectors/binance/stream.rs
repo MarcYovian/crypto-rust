@@ -334,7 +334,7 @@ mod tests {
 
     #[test]
     fn user_stream_redacts_listen_key_in_url_and_errors() {
-        let listen_key = "pqia91ma19a5s61cv6a81va65sdf19v8a65a1";
+        let listen_key = "test_listen_key_0000_suffix";
         let state = StreamState {
             adapter: BinanceStreamAdapter::new(false),
             kind: StreamKind::UserData(listen_key.to_owned()),
@@ -345,12 +345,12 @@ mod tests {
         };
 
         let safe_url = state.redacted_url();
-        assert_eq!(safe_url, "wss://fstream.binance.com/ws/pqia...65a1");
+        assert_eq!(safe_url, "wss://fstream.binance.com/ws/test...ffix");
         assert!(!safe_url.contains(listen_key));
 
         let raw_err = format!("WebSocket handshake failed at wss://fstream.binance.com/ws/{listen_key}");
         let safe_err = state.sanitize_error(&raw_err);
         assert!(!safe_err.contains(listen_key));
-        assert!(safe_err.contains("pqia...65a1"));
+        assert!(safe_err.contains("test...ffix"));
     }
 }
