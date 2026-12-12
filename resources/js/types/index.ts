@@ -469,7 +469,7 @@ export interface TradeOrderDto {
     purpose: string;
     target_id: string | null;
     parent_algo_order_id: string | null;
-    order_category: 'REGULAR' | 'ALGO_CONDITIONAL' | string;
+    order_category: 'REGULAR' | 'ALGO_CONDITIONAL' | (string & {});
     order_type: string;
     side: string;
     position_side: string;

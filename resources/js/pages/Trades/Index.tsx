@@ -32,12 +32,7 @@ const TRADE_STATUS_TABS = [
     'SL_HIT',
 ] as const;
 
-export default function TradesIndex({
-    trades = [],
-    pagination,
-    exchange_accounts = [],
-    filters,
-}: TradesIndexProps) {
+export default function TradesIndex({ trades, pagination, exchange_accounts, filters }: TradesIndexProps) {
     useUserRealtimeSync({
         only: ['trades', 'risk_banner'],
         eventTypes: ['trade_update', 'risk_update'],
@@ -47,11 +42,7 @@ export default function TradesIndex({
     const accountLabelById = new Map(exchange_accounts.map((acc) => [acc.id, acc.label]));
 
     const handleStatusChange = (status: string) => {
-        router.get(
-            '/trades',
-            status === 'ALL' ? {} : { status },
-            { preserveState: true, preserveScroll: true },
-        );
+        router.get('/trades', status === 'ALL' ? {} : { status }, { preserveState: true, preserveScroll: true });
     };
 
     const handlePageChange = (nextPage: number) => {
@@ -216,7 +207,8 @@ export default function TradesIndex({
                                                     {formatPrice(trade.current_stop_loss)}
                                                 </td>
                                                 <td className="tabular-metric px-3.5 py-3 text-right font-mono text-xs text-fg-secondary">
-                                                    {formatDecimal(trade.remaining_qty, 4)} / {formatDecimal(trade.lot_size, 4)}
+                                                    {formatDecimal(trade.remaining_qty, 4)} /{' '}
+                                                    {formatDecimal(trade.lot_size, 4)}
                                                 </td>
                                                 <td className="tabular-metric px-3.5 py-3 text-right">
                                                     <span

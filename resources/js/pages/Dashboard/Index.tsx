@@ -286,7 +286,10 @@ export default function DashboardIndex({
                 </section>
 
                 {/* Live Equity, 24h Risk Gauge & Worker Health */}
-                <section aria-label="Live Equity and Worker Health" className="grid grid-cols-1 gap-4 xl:grid-cols-12 xl:gap-5">
+                <section
+                    aria-label="Live Equity and Worker Health"
+                    className="grid grid-cols-1 gap-4 xl:grid-cols-12 xl:gap-5"
+                >
                     <article className="nebula-card relative overflow-hidden p-5 sm:p-6 xl:col-span-8">
                         <div className="flex flex-wrap items-start justify-between gap-4">
                             <div>
@@ -327,7 +330,8 @@ export default function DashboardIndex({
                                         equityDelta >= 0 ? 'text-success-text' : 'text-danger-text',
                                     ].join(' ')}
                                 >
-                                    {formatSignedUsdt(equityDelta)} today (24h loss: ${formatDecimal(totalRealizedLoss, 2)})
+                                    {formatSignedUsdt(equityDelta)} today (24h loss: $
+                                    {formatDecimal(totalRealizedLoss, 2)})
                                 </p>
                             </div>
                         </div>
@@ -503,7 +507,8 @@ export default function DashboardIndex({
                                 Active Positions &amp; Pending Approvals
                             </h2>
                             <p className="mt-0.5 text-xs text-fg-muted">
-                                Real-time positions synced over WebSocket. Click any trade to inspect orders &amp; fills.
+                                Real-time positions synced over WebSocket. Click any trade to inspect orders &amp;
+                                fills.
                             </p>
                         </div>
                         <Link
@@ -549,10 +554,7 @@ export default function DashboardIndex({
                                     {active_trades.map((trade) => {
                                         const pnlNum = Number(trade.realized_pnl) || 0;
                                         return (
-                                            <tr
-                                                key={trade.id}
-                                                className="transition-colors hover:bg-white/[0.025]"
-                                            >
+                                            <tr key={trade.id} className="transition-colors hover:bg-white/[0.025]">
                                                 <td className="px-3.5 py-3">
                                                     <Link
                                                         href={`/trades/${trade.id}`}
@@ -596,7 +598,8 @@ export default function DashboardIndex({
                                                     {formatPrice(trade.current_stop_loss)}
                                                 </td>
                                                 <td className="tabular-metric px-3.5 py-3 text-right font-mono text-xs text-fg-secondary">
-                                                    {formatDecimal(trade.remaining_qty, 4)} / {formatDecimal(trade.lot_size, 4)}
+                                                    {formatDecimal(trade.remaining_qty, 4)} /{' '}
+                                                    {formatDecimal(trade.lot_size, 4)}
                                                 </td>
                                                 <td className="tabular-metric px-3.5 py-3 text-right">
                                                     <span

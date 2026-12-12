@@ -33,12 +33,7 @@ interface FlattenedFill extends TradeOrderFillDto {
     orderType: string;
 }
 
-const EMERGENCY_CLOSEABLE_STATUSES = new Set([
-    'OPEN',
-    'PARTIALLY_CLOSED',
-    'SL_MOVED_TO_BE',
-    'TRAILING_ACTIVE',
-]);
+const EMERGENCY_CLOSEABLE_STATUSES = new Set(['OPEN', 'PARTIALLY_CLOSED', 'SL_MOVED_TO_BE', 'TRAILING_ACTIVE']);
 
 export default function TradesShow({ trade, exchange_account }: TradeShowProps) {
     const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null);
@@ -302,7 +297,9 @@ export default function TradesShow({ trade, exchange_account }: TradeShowProps) 
                                 Take-Profit Targets &amp; Allocation
                             </h2>
                             <p className="mt-0.5 text-xs text-fg-muted">
-                                Partial exit allocation ({trade.targets.map((t) => `${Number(t.allocation_pct)}%`).join(' / ') || 'None'}) and stop-loss automation triggers.
+                                Partial exit allocation (
+                                {trade.targets.map((t) => `${Number(t.allocation_pct)}%`).join(' / ') || 'None'}) and
+                                stop-loss automation triggers.
                             </p>
                         </div>
                     </div>
@@ -350,7 +347,8 @@ export default function TradesShow({ trade, exchange_account }: TradeShowProps) 
                                         <div className="mt-1.5 flex items-baseline justify-between text-xs">
                                             <span className="text-fg-muted">Filled Qty</span>
                                             <span className="tabular-metric font-mono text-fg-secondary">
-                                                {formatDecimal(target.executed_qty, 4)} / {formatDecimal(target.planned_qty, 4)}
+                                                {formatDecimal(target.executed_qty, 4)} /{' '}
+                                                {formatDecimal(target.planned_qty, 4)}
                                             </span>
                                         </div>
 
@@ -386,10 +384,7 @@ export default function TradesShow({ trade, exchange_account }: TradeShowProps) 
                 {/* Orders Table (REGULAR vs ALGO_CONDITIONAL) */}
                 <section aria-labelledby="orders-heading" className="obsidian-card p-5 sm:p-6">
                     <div>
-                        <h2
-                            id="orders-heading"
-                            className="text-base font-semibold tracking-[-0.015em] text-fg-primary"
-                        >
+                        <h2 id="orders-heading" className="text-base font-semibold tracking-[-0.015em] text-fg-primary">
                             Exchange Orders
                         </h2>
                         <p className="mt-0.5 text-xs text-fg-muted">
@@ -418,7 +413,10 @@ export default function TradesShow({ trade, exchange_account }: TradeShowProps) 
                                     {trade.orders.map((order) => {
                                         const isAlgo = order.order_category === 'ALGO_CONDITIONAL';
                                         return (
-                                            <tr key={order.id} className="align-top transition-colors hover:bg-white/[0.025]">
+                                            <tr
+                                                key={order.id}
+                                                className="align-top transition-colors hover:bg-white/[0.025]"
+                                            >
                                                 <td className="px-3.5 py-3">
                                                     <div className="flex items-center gap-2">
                                                         <span className="font-semibold text-fg-primary">

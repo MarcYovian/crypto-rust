@@ -1,23 +1,8 @@
 import { Head, Link, router } from '@inertiajs/react';
-import {
-    AlertTriangleIcon,
-    CandlestickChartIcon,
-    CheckCircleIcon,
-    DatabaseIcon,
-} from '@/components/Icons';
+import { AlertTriangleIcon, CandlestickChartIcon, CheckCircleIcon, DatabaseIcon } from '@/components/Icons';
 import AppShell from '@/layouts/AppShell';
-import {
-    formatDecimal,
-    formatPrice,
-    formatTimestamp,
-    getTradeStatusBadgeClasses,
-} from '@/lib/tradingFormat';
-import type {
-    FundingRateDto,
-    InstrumentItem,
-    MarketDataIssueDto,
-    OpenInterestDto,
-} from '@/types';
+import { formatDecimal, formatPrice, formatTimestamp, getTradeStatusBadgeClasses } from '@/lib/tradingFormat';
+import type { FundingRateDto, InstrumentItem, MarketDataIssueDto, OpenInterestDto } from '@/types';
 
 interface MarketDataPageProps {
     instruments: InstrumentItem[];
@@ -31,10 +16,10 @@ interface MarketDataPageProps {
 }
 
 export default function MarketDataIndex({
-    instruments = [],
-    funding_rates = [],
-    open_interest = [],
-    issues = [],
+    instruments,
+    funding_rates,
+    open_interest,
+    issues,
     filters,
 }: MarketDataPageProps) {
     const selectedInstrument =
@@ -56,11 +41,10 @@ export default function MarketDataIndex({
         }
         const idNum = Number(instrumentIdRaw);
         const inst = instruments.find((item) => item.id === idNum);
-        router.get(
-            '/market-data',
-            inst ? { instrument_id: inst.id, symbol: inst.ticker } : { instrument_id: idNum },
-            { preserveState: true, preserveScroll: true },
-        );
+        router.get('/market-data', inst ? { instrument_id: inst.id, symbol: inst.ticker } : { instrument_id: idNum }, {
+            preserveState: true,
+            preserveScroll: true,
+        });
     };
 
     return (
@@ -124,9 +108,7 @@ export default function MarketDataIndex({
                                 className="inline-flex h-10 items-center gap-2 rounded-[10px] border border-[rgba(255,255,255,0.12)] bg-surface-alt px-4 text-xs font-medium text-fg-primary transition-colors hover:bg-elevated"
                             >
                                 <CandlestickChartIcon className="h-4 w-4 text-accent-300" />
-                                <span>
-                                    {selectedInstrument ? `Chart ${selectedInstrument.ticker}` : 'Open /chart'}
-                                </span>
+                                <span>{selectedInstrument ? `Chart ${selectedInstrument.ticker}` : 'Open /chart'}</span>
                             </Link>
                         </div>
                     </div>
@@ -216,7 +198,8 @@ export default function MarketDataIndex({
                                     Open Interest
                                 </h2>
                                 <p className="mt-0.5 text-xs text-fg-muted">
-                                    Aggregated open interest contracts &amp; notional value ({open_interest.length} rows)
+                                    Aggregated open interest contracts &amp; notional value ({open_interest.length}{' '}
+                                    rows)
                                 </p>
                             </div>
                         </div>
@@ -325,7 +308,9 @@ export default function MarketDataIndex({
                                                 </td>
                                                 <td className="tabular-metric px-3.5 py-3 text-xs text-fg-muted">
                                                     {issue.start_time_ms ? formatTimestamp(issue.start_time_ms) : '—'}
-                                                    {issue.end_time_ms ? ` -> ${formatTimestamp(issue.end_time_ms)}` : ''}
+                                                    {issue.end_time_ms
+                                                        ? ` -> ${formatTimestamp(issue.end_time_ms)}`
+                                                        : ''}
                                                 </td>
                                                 <td className="tabular-metric px-3.5 py-3 text-xs text-fg-muted">
                                                     {formatTimestamp(issue.detected_at_ms)}
@@ -334,7 +319,9 @@ export default function MarketDataIndex({
                                                     <span
                                                         className={[
                                                             'inline-flex h-6 items-center gap-1 rounded-full border px-2.5 text-xs font-medium',
-                                                            getTradeStatusBadgeClasses(isResolved ? 'RESOLVED' : 'PENDING'),
+                                                            getTradeStatusBadgeClasses(
+                                                                isResolved ? 'RESOLVED' : 'PENDING',
+                                                            ),
                                                         ].join(' ')}
                                                     >
                                                         {isResolved ? (

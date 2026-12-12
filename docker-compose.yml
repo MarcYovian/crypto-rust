@@ -1,149 +1,149 @@
 services:
-  app:
-    image: crypto-rust:prod
-    build:
-      context: .
-      target: prod
-    container_name: crypto_rust_app
-    restart: unless-stopped
-    working_dir: /app
-    command: ["/app/crypto-rust", "serve", "--host", "0.0.0.0", "--port", "8000"]
-    env_file:
-      - .env
-    ports:
-      - "127.0.0.1:${APP_PORT:-8095}:8000"
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    networks:
-      - crypto_rust_net
-      - cloudflare_net
-    dns:
-      - "1.1.1.1"
-      - "8.8.8.8"
+    app:
+        image: crypto-rust:prod
+        build:
+            context: .
+            target: prod
+        container_name: crypto_rust_app
+        restart: unless-stopped
+        working_dir: /app
+        command: ['/app/crypto-rust', 'serve', '--host', '0.0.0.0', '--port', '8000']
+        env_file:
+            - .env
+        ports:
+            - '127.0.0.1:${APP_PORT:-8095}:8000'
+        depends_on:
+            postgres:
+                condition: service_healthy
+            redis:
+                condition: service_healthy
+        networks:
+            - crypto_rust_net
+            - cloudflare_net
+        dns:
+            - '1.1.1.1'
+            - '8.8.8.8'
 
-  market_worker:
-    image: crypto-rust:prod
-    pull_policy: never
-    container_name: crypto_rust_market_worker
-    restart: unless-stopped
-    working_dir: /app
-    command: ["/app/crypto-rust", "market:ingest"]
-    env_file:
-      - .env
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    networks:
-      - crypto_rust_net
-    dns:
-      - "1.1.1.1"
-      - "8.8.8.8"
+    market_worker:
+        image: crypto-rust:prod
+        pull_policy: never
+        container_name: crypto_rust_market_worker
+        restart: unless-stopped
+        working_dir: /app
+        command: ['/app/crypto-rust', 'market:ingest']
+        env_file:
+            - .env
+        depends_on:
+            postgres:
+                condition: service_healthy
+            redis:
+                condition: service_healthy
+        networks:
+            - crypto_rust_net
+        dns:
+            - '1.1.1.1'
+            - '8.8.8.8'
 
-  queue:
-    image: crypto-rust:prod
-    pull_policy: never
-    container_name: crypto_rust_queue
-    restart: unless-stopped
-    working_dir: /app
-    command: ["/app/crypto-rust", "queue:work"]
-    env_file:
-      - .env
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    networks:
-      - crypto_rust_net
-    dns:
-      - "1.1.1.1"
-      - "8.8.8.8"
+    queue:
+        image: crypto-rust:prod
+        pull_policy: never
+        container_name: crypto_rust_queue
+        restart: unless-stopped
+        working_dir: /app
+        command: ['/app/crypto-rust', 'queue:work']
+        env_file:
+            - .env
+        depends_on:
+            postgres:
+                condition: service_healthy
+            redis:
+                condition: service_healthy
+        networks:
+            - crypto_rust_net
+        dns:
+            - '1.1.1.1'
+            - '8.8.8.8'
 
-  autopilot:
-    image: crypto-rust:prod
-    pull_policy: never
-    container_name: crypto_rust_autopilot
-    restart: unless-stopped
-    working_dir: /app
-    command: ["/app/crypto-rust", "autopilot:run"]
-    env_file:
-      - .env
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    networks:
-      - crypto_rust_net
-    dns:
-      - "1.1.1.1"
-      - "8.8.8.8"
+    autopilot:
+        image: crypto-rust:prod
+        pull_policy: never
+        container_name: crypto_rust_autopilot
+        restart: unless-stopped
+        working_dir: /app
+        command: ['/app/crypto-rust', 'autopilot:run']
+        env_file:
+            - .env
+        depends_on:
+            postgres:
+                condition: service_healthy
+            redis:
+                condition: service_healthy
+        networks:
+            - crypto_rust_net
+        dns:
+            - '1.1.1.1'
+            - '8.8.8.8'
 
-  scheduler:
-    image: crypto-rust:prod
-    pull_policy: never
-    container_name: crypto_rust_scheduler
-    restart: unless-stopped
-    working_dir: /app
-    command: ["/app/crypto-rust", "schedule:work"]
-    env_file:
-      - .env
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    networks:
-      - crypto_rust_net
-    dns:
-      - "1.1.1.1"
-      - "8.8.8.8"
+    scheduler:
+        image: crypto-rust:prod
+        pull_policy: never
+        container_name: crypto_rust_scheduler
+        restart: unless-stopped
+        working_dir: /app
+        command: ['/app/crypto-rust', 'schedule:work']
+        env_file:
+            - .env
+        depends_on:
+            postgres:
+                condition: service_healthy
+            redis:
+                condition: service_healthy
+        networks:
+            - crypto_rust_net
+        dns:
+            - '1.1.1.1'
+            - '8.8.8.8'
 
-  postgres:
-    image: timescale/timescaledb:latest-pg17
-    container_name: crypto_rust_postgres
-    restart: unless-stopped
-    command: ["postgres", "-c", "shared_preload_libraries=timescaledb"]
-    environment:
-      POSTGRES_DB: ${POSTGRES_DB:-crypto_rust}
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-secret}
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-crypto_rust}"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-    networks:
-      - crypto_rust_net
+    postgres:
+        image: timescale/timescaledb:latest-pg17
+        container_name: crypto_rust_postgres
+        restart: unless-stopped
+        command: ['postgres', '-c', 'shared_preload_libraries=timescaledb']
+        environment:
+            POSTGRES_DB: ${POSTGRES_DB:-crypto_rust}
+            POSTGRES_USER: ${POSTGRES_USER:-postgres}
+            POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-secret}
+        volumes:
+            - postgres_data:/var/lib/postgresql/data
+        healthcheck:
+            test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-crypto_rust}']
+            interval: 5s
+            timeout: 5s
+            retries: 10
+        networks:
+            - crypto_rust_net
 
-  redis:
-    image: redis:7-alpine
-    container_name: crypto_rust_redis
-    restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
-    volumes:
-      - redis_data:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-    networks:
-      - crypto_rust_net
+    redis:
+        image: redis:7-alpine
+        container_name: crypto_rust_redis
+        restart: unless-stopped
+        command: ['redis-server', '--appendonly', 'yes']
+        volumes:
+            - redis_data:/data
+        healthcheck:
+            test: ['CMD', 'redis-cli', 'ping']
+            interval: 5s
+            timeout: 5s
+            retries: 10
+        networks:
+            - crypto_rust_net
 
 volumes:
-  postgres_data:
-  redis_data:
+    postgres_data:
+    redis_data:
 
 networks:
-  crypto_rust_net:
-    driver: bridge
-  cloudflare_net:
-    external: true
+    crypto_rust_net:
+        driver: bridge
+    cloudflare_net:
+        external: true

@@ -28,12 +28,7 @@ interface SignalsPageProps {
 
 const VALIDATION_FILTERS = ['ALL', 'VALID', 'REJECTED'] as const;
 
-export default function SignalsIndex({
-    signals = [],
-    pagination,
-    exchange_accounts = [],
-    filters,
-}: SignalsPageProps) {
+export default function SignalsIndex({ signals, pagination, exchange_accounts, filters }: SignalsPageProps) {
     const defaultAccount =
         exchange_accounts.find((acc) => acc.is_default && acc.is_active) ??
         exchange_accounts.find((acc) => acc.is_active) ??
@@ -59,11 +54,10 @@ export default function SignalsIndex({
     };
 
     const handleFilterChange = (status: string) => {
-        router.get(
-            '/signals',
-            status === 'ALL' ? {} : { validation_status: status },
-            { preserveState: true, preserveScroll: true },
-        );
+        router.get('/signals', status === 'ALL' ? {} : { validation_status: status }, {
+            preserveState: true,
+            preserveScroll: true,
+        });
     };
 
     const handlePageChange = (nextPage: number) => {
@@ -107,7 +101,10 @@ export default function SignalsIndex({
 
                     <form onSubmit={handleSubmit} className="mt-5 space-y-4">
                         <div>
-                            <label htmlFor="signal-raw-text" className="mb-1.5 block text-xs font-medium text-fg-secondary">
+                            <label
+                                htmlFor="signal-raw-text"
+                                className="mb-1.5 block text-xs font-medium text-fg-secondary"
+                            >
                                 Raw Signal Text
                             </label>
                             <textarea
@@ -215,7 +212,11 @@ export default function SignalsIndex({
                             </p>
                         </div>
 
-                        <div role="tablist" aria-label="Filter signals by validation status" className="flex items-center gap-1.5 rounded-[10px] border border-[rgba(255,255,255,0.08)] bg-surface-alt p-1">
+                        <div
+                            role="tablist"
+                            aria-label="Filter signals by validation status"
+                            className="flex items-center gap-1.5 rounded-[10px] border border-[rgba(255,255,255,0.08)] bg-surface-alt p-1"
+                        >
                             {VALIDATION_FILTERS.map((status) => {
                                 const selected = activeFilter === status;
                                 return (
@@ -266,7 +267,10 @@ export default function SignalsIndex({
                                         const displaySymbol = signal.symbol ?? signal.raw_symbol;
                                         const isValid = signal.validation_status.toUpperCase() === 'VALID';
                                         return (
-                                            <tr key={signal.id} className="align-top transition-colors hover:bg-white/[0.025]">
+                                            <tr
+                                                key={signal.id}
+                                                className="align-top transition-colors hover:bg-white/[0.025]"
+                                            >
                                                 <td className="px-3.5 py-3">
                                                     <p className="font-semibold text-fg-primary">{displaySymbol}</p>
                                                     <p className="mt-0.5 font-mono text-[11px] uppercase text-fg-muted">
