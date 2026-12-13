@@ -1,4 +1,5 @@
 use app::models::{Instrument, User, Watchlist, WatchlistItem};
+use app::services::redis_ns;
 use laravel::db;
 use laravel::redis::{self, Commands};
 use laravel::str::Uuid;
@@ -40,7 +41,7 @@ async fn watchlists_auto_seed_default_favorites_and_hydrate_redis_ticker(app: Ap
     let streaming = Instrument::factory().binance().streaming().create().await?;
     let non_streaming = Instrument::factory().binance().create().await?;
 
-    let ticker_key = format!("ticker:{}", streaming.ticker.to_ascii_uppercase());
+    let ticker_key = redis_ns::key(&format!("ticker:{}", streaming.ticker.to_ascii_uppercase()));
     let ticker_payload = json!({
         "symbol": streaming.ticker.to_ascii_uppercase(),
         "last_price": "95123.45",
@@ -341,8 +342,8 @@ async fn instruments_all_filter_and_stats_hot_and_cold_paths(app: Application) -
     .await?;
 
     let symbol = non_streaming.ticker.to_ascii_uppercase();
-    let ticker_key = format!("ticker:{symbol}");
-    let stats_key = format!("stats52w:{symbol}");
+    let ticker_key = redis_ns::key(&format!("ticker:{symbol}"));
+    let stats_key = redis_ns::key(&format!("stats52w:{symbol}"));
 
     // Ensure Redis keys are absent for cold path test
     let mut conn = redis::default_connection()?;

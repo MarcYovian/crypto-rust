@@ -1,0 +1,612 @@
+openapi: 3.1.0
+info:
+    title: crypto-rust API
+    version: 1.0.0
+    description: |
+        Canonical REST API contract derived from `src/routes/api.rs` and `src/http/envelope.rs`.
+        All `/api/v1/*` business endpoints wrap responses in the standard Envelope (`success`, `data`/`error`, `meta.trace_id`).
+        Authenticated endpoints require Laravel session cookies + CSRF token (no Bearer token auth).
+        Real-time market/trade/risk/alert streaming is served over `GET /ws` (`src/http/handlers/ws.rs`).
+servers:
+    - url: http://127.0.0.1:8095
+      description: Local Docker dev server
+
+components:
+    securitySchemes:
+        sessionCookie:
+            type: apiKey
+            in: cookie
+            name: laravel_session
+        csrfHeader:
+            type: apiKey
+            in: header
+            name: X-CSRF-TOKEN
+        telegramSecret:
+            type: apiKey
+            in: header
+            name: x-telegram-bot-api-secret-token
+        internalToken:
+            type: apiKey
+            in: header
+            name: x-internal-token
+
+    schemas:
+        EnvelopeMeta:
+            type: object
+            required: [timestamp, trace_id]
+            properties:
+                timestamp: { type: string, format: date-time }
+                trace_id: { type: string }
+                pagination:
+                    type: object
+                    nullable: true
+                    properties:
+                        page: { type: integer }
+                        per_page: { type: integer }
+                        total: { type: integer }
+        SuccessEnvelope:
+            type: object
+            required: [success, data, meta]
+            properties:
+                success: { type: boolean, const: true }
+                data: {}
+                meta: { $ref: '#/components/schemas/EnvelopeMeta' }
+        ErrorEnvelope:
+            type: object
+            required: [success, error]
+            properties:
+                success: { type: boolean, const: false }
+                error:
+                    type: object
+                    required: [code, message, trace_id]
+                    properties:
+                        code: { type: string }
+                        message: { type: string }
+                        details: { nullable: true }
+                        trace_id: { type: string }
+
+    responses:
+        Ok:
+            description: Success response wrapped in standard envelope
+            content:
+                application/json:
+                    schema: { $ref: '#/components/schemas/SuccessEnvelope' }
+        Unauthorized:
+            description: Unauthenticated session
+            content:
+                application/json:
+                    schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        NotFound:
+            description: Resource not found or owned by another tenant (IDOR-safe 404)
+            content:
+                application/json:
+                    schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+paths:
+    /up:
+        get:
+            tags: [Health]
+            summary: Framework liveness probe (registered in src/app.rs)
+            responses:
+                '200': { description: OK }
+
+    /api/version:
+        get:
+            tags: [Health]
+            summary: Framework version metadata
+            responses:
+                '200': { description: 'JSON object containing laravel framework version' }
+
+    /api/v1/health/live:
+        get:
+            tags: [Health]
+            summary: Application liveness probe
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/health/ready:
+        get:
+            tags: [Health]
+            summary: Readiness probe verifying PostgreSQL 17/TimescaleDB and Redis 7
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+                '503': { description: Dependency unavailable }
+
+    /api/v1/webhooks/telegram:
+        post:
+            tags: [Webhooks]
+            summary: Telegram Bot webhook ingestion (rate limit 60/min; dispatches encrypted ProcessTelegramUpdate)
+            security:
+                - telegramSecret: []
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+                '401': { $ref: '#/components/responses/Unauthorized' }
+
+    /api/v1/internal/stream-events:
+        post:
+            tags: [Internal]
+            summary: Internal stream event ingestion for worker-to-app dispatch
+            security:
+                - internalToken: []
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+                '401': { $ref: '#/components/responses/Unauthorized' }
+
+    /api/v1/users/me:
+        get:
+            tags: [Users]
+            summary: Current user, trading profile, telegram identity, and exchange accounts
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+                '401': { $ref: '#/components/responses/Unauthorized' }
+
+    /api/v1/users/audit-logs:
+        get:
+            tags: [Users]
+            summary: Paginated audit trail from `audit_logs` view for current user
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/users/settings:
+        put:
+            tags: [Users]
+            summary: Update `user_trading_profiles` risk, leverage, FOMO, TP allocations, and bot pause state
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/users/profile:
+        put:
+            tags: [Users]
+            summary: Update user name/email profile
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/users/password:
+        put:
+            tags: [Users]
+            summary: Rotate account password (rate limit 5/min)
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/users/telegram/link-token:
+        post:
+            tags: [Users]
+            summary: Generate short-lived Telegram linking token (`tg:link:{token}`)
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/users/telegram:
+        delete:
+            tags: [Users]
+            summary: Unlink `user_telegram_identities` record
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/users/credentials:
+        get:
+            tags: [Credentials]
+            summary: List user exchange accounts with masked API keys
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+        post:
+            tags: [Credentials]
+            summary: Verify non-custodial key (`can_withdraw = FALSE`) and store encrypted in `CryptoVault` v2 (rate limit 5/min)
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '201': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/users/credentials/{id}/default:
+        post:
+            tags: [Credentials]
+            summary: Set active default exchange account
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  schema: { type: string, format: uuid }
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+                '404': { $ref: '#/components/responses/NotFound' }
+
+    /api/v1/users/credentials/{id}:
+        delete:
+            tags: [Credentials]
+            summary: Cryptographically shred exchange credential secrets and remove account
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  schema: { type: string, format: uuid }
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+                '404': { $ref: '#/components/responses/NotFound' }
+
+    /api/v1/exchanges/balance:
+        get:
+            tags: [Exchanges]
+            summary: Live USDT balance, Gross/Net realized PnL (`24h|7d|30d`), and active positions (rate limit 30/min, 15s Redis cache)
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            parameters:
+                - name: exchange_account_id
+                  in: query
+                  schema: { type: string, format: uuid }
+                - name: period
+                  in: query
+                  schema: { type: string, enum: [24h, 7d, 30d] }
+                - name: refresh
+                  in: query
+                  schema: { type: boolean }
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/risk/status:
+        get:
+            tags: [Risk]
+            summary: Rolling 24h loss status and circuit breaker state per exchange account
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/risk/reset-circuit-breaker:
+        post:
+            tags: [Risk]
+            summary: 'Manually reset `LOCKED` circuit breaker (`confirm: true`, distributed-locked, returns 409 if bot paused)'
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/signals/parse:
+        post:
+            tags: [Signals]
+            summary: Parse raw signal text, resolve 1000x aliases, evaluate deviation, and persist pending trade
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/signals:
+        get:
+            tags: [Signals]
+            summary: List user signals and targets
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/signals/{id}:
+        get:
+            tags: [Signals]
+            summary: Show single signal detail (tenant-scoped)
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  schema: { type: string, format: uuid }
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+                '404': { $ref: '#/components/responses/NotFound' }
+
+    /api/v1/trades:
+        get:
+            tags: [Trades]
+            summary: List user trades with lifecycle statuses
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/trades/{id}:
+        get:
+            tags: [Trades]
+            summary: Show trade detail with targets, `REGULAR`/`ALGO_CONDITIONAL` orders, fills, and `trade_events`
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  schema: { type: string, format: uuid }
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+                '404': { $ref: '#/components/responses/NotFound' }
+
+    /api/v1/trades/{id}/approve:
+        post:
+            tags: [Trades]
+            summary: Approve pending trade under distributed lock (Anti-FOMO -> sizer -> entry + fail-closed Algo SL)
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  schema: { type: string, format: uuid }
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+                '404': { $ref: '#/components/responses/NotFound' }
+
+    /api/v1/trades/{id}/reject:
+        post:
+            tags: [Trades]
+            summary: Reject pending trade
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  schema: { type: string, format: uuid }
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+                '404': { $ref: '#/components/responses/NotFound' }
+
+    /api/v1/trades/{id}/emergency-close:
+        post:
+            tags: [Trades]
+            summary: Market-flatten 100% remaining position and cancel all open regular + algo orders
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  schema: { type: string, format: uuid }
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+                '404': { $ref: '#/components/responses/NotFound' }
+
+    /api/v1/instruments:
+        get:
+            tags: [MarketData]
+            summary: List trading instruments (supports lazy Binance sync via `?all=true`)
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/instruments/{id}/stats:
+        get:
+            tags: [MarketData]
+            summary: 24h ticker, mark price, funding rate, and 52w range stats for instrument
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  schema: { type: integer }
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/market/funding-rates:
+        get:
+            tags: [MarketData]
+            summary: Funding rate history from `market_funding_rates`
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/market/open-interest:
+        get:
+            tags: [MarketData]
+            summary: Open interest history from `market_open_interest`
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/market/issues:
+        get:
+            tags: [MarketData]
+            summary: Detected data gaps/anomalies from `market_data_issues`
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/candles:
+        get:
+            tags: [Chart]
+            summary: OHLCV candles across 10 timeframes (`candles_1m` + 9 CAgGs) with single-flight REST hydration
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/layouts:
+        get:
+            tags: [Chart]
+            summary: List user chart layouts and indicators
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+        post:
+            tags: [Chart]
+            summary: Create chart layout
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '201': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/layouts/{id}:
+        get:
+            tags: [Chart]
+            summary: Show chart layout
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  schema: { type: string, format: uuid }
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+        put:
+            tags: [Chart]
+            summary: Update chart layout
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  schema: { type: string, format: uuid }
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+        delete:
+            tags: [Chart]
+            summary: Delete chart layout
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  schema: { type: string, format: uuid }
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/drawings:
+        get:
+            tags: [Chart]
+            summary: List persisted `ISeriesPrimitive` drawings
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+        post:
+            tags: [Chart]
+            summary: Create chart drawing
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '201': { $ref: '#/components/responses/Ok' }
+        delete:
+            tags: [Chart]
+            summary: Clear chart drawings for symbol
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/drawings/{id}:
+        put:
+            tags: [Chart]
+            summary: Update chart drawing
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  schema: { type: string, format: uuid }
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+        delete:
+            tags: [Chart]
+            summary: Delete chart drawing
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  schema: { type: string, format: uuid }
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/alerts:
+        get:
+            tags: [Chart]
+            summary: List price alerts
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+        post:
+            tags: [Chart]
+            summary: Create price alert (`crossing_up`, `crossing_down`, `crossing`)
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '201': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/alerts/{id}:
+        put:
+            tags: [Chart]
+            summary: Update price alert
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  schema: { type: string, format: uuid }
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+        delete:
+            tags: [Chart]
+            summary: Delete price alert
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  schema: { type: string, format: uuid }
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/watchlists:
+        get:
+            tags: [Chart]
+            summary: List user watchlists
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+        post:
+            tags: [Chart]
+            summary: Create watchlist
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            responses:
+                '201': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/watchlists/{id}:
+        put:
+            tags: [Chart]
+            summary: Update watchlist
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  schema: { type: string, format: uuid }
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+        delete:
+            tags: [Chart]
+            summary: Delete watchlist
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  schema: { type: string, format: uuid }
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/watchlists/{id}/items:
+        post:
+            tags: [Chart]
+            summary: Add instrument to watchlist
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  schema: { type: string, format: uuid }
+            responses:
+                '201': { $ref: '#/components/responses/Ok' }
+
+    /api/v1/watchlists/{id}/items/{instrument_id}:
+        delete:
+            tags: [Chart]
+            summary: Remove instrument from watchlist
+            security: [{ sessionCookie: [], csrfHeader: [] }]
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  schema: { type: string, format: uuid }
+                - name: instrument_id
+                  in: path
+                  required: true
+                  schema: { type: integer }
+            responses:
+                '200': { $ref: '#/components/responses/Ok' }

@@ -1,47 +1,54 @@
-# Laravel for Rust Application
+# crypto-rust
 
-This is a full-stack Laravel for Rust application with an Inertia + React + TypeScript + Tailwind frontend.
+Multi-tenant crypto futures trading, non-custodial vault, Telegram bot, and `/chart` terminal on `laravel-rust` (Rust 2024), TimescaleDB (PG 17), Redis 7, Inertia v3, React 19, Tailwind v4. Scope: **Personal workspace**.
 
-## Project Layout
-
-- `src/app.rs` — Application configuration (`Application::configure()`), migrations, auth, routing, and middleware.
-- `src/routes/` — Route definitions (`web.rs`, `api.rs`, `channels.rs`).
-- `src/http/handlers/` — Request handlers organized by resource.
-- `src/http/middleware/` — Application middleware (including `HandleInertiaRequests`).
-- `src/models/` — Database models and factories.
-- `src/config/` — Application configuration structs.
-- `src/console/` — Console commands.
-- `src/events/` & `src/listeners/` — Application events and listeners.
-- `database/migrations/` — SQL migrations.
-- `resources/js/pages/` — Inertia React page components.
-- `tests/` — Feature and direct component tests (`#[laravel::test]`).
-
+<!-- AGENTS-GENERATED:START -->
 ## Commands
 
-- Run tests: `cargo test` (filter by name, e.g. `cargo test posts`)
-- Run app commands: `laravel <command>` (e.g. `laravel route:list`, `laravel list`, `laravel migrate`), or `cargo run -- <command>` if the `laravel` CLI is not installed
-- Lint Rust: `cargo clippy --all-targets`
-- Format Rust: `cargo fmt`
-- Typecheck frontend: `npm run types:check`
-- Lint/format frontend: `npm run check` / `npm run check:fix`
-- Build frontend assets: `npm run build` (or `npm run build:ssr` for SSR)
+Run inside Docker dev (`docker compose -f docker-compose.yml -f docker-compose.dev.yml exec app <cmd>`) or natively:
 
-## Conventions
+- Dev stack: `docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build` (`:8095`, Vite `:5173`)
+- Migrate & seed: `cargo run -- migrate` / `cargo run -- db:seed`
+- Rust tests: `cargo test` (filter: `cargo test <suite>`)
+- Rust lint/fmt: `cargo clippy --all-targets -- -D warnings` / `cargo fmt --check`
+- Frontend: `npm run types:check` / `npm run check` / `npm run build`
+- E2E tests: `npm run test:e2e` (needs running app + `EXCHANGE_CONNECTOR_DRIVER=mock`)
+- Doc gate: `bash scripts/verify-docs.sh`
 
-- Check the installed framework docs first. Never guess Laravel for Rust APIs from Laravel PHP or other Rust frameworks—use the `writing-laravel-rust-apps` skill to locate and read the exact Markdown docs for the installed `laravel-rust` version.
-- Check sibling files before adding new code and match the application's existing patterns. Be disciplined about creating new folders—organize cleanly by domain, keep a model's factory and policy in the same file as the model, and group small sets of events or listeners together rather than splitting every type into its own file.
-- Keep handlers lean and resource-oriented, using standard CRUD actions (`index`, `show`, `create`, `store`, `edit`, `update`, `destroy`). When an operation doesn't fit those verbs, create a focused sub-resource handler module rather than adding custom verb functions to an existing resource.
-- Write expressive, direct, idiomatic Rust. Favor clear domain names, short cohesive functions, and shallow structure over layers of indirection (no speculative repositories or abstract wrappers). Use comments sparingly—only for a non-obvious *why*, never to narrate what the code does.
-- Keep tests straightforward and focused on app behavior. Write HTTP feature tests (`app.get`, `app.post`, etc.) with subsystem fakes (`queue::fake`, `mail::fake`, etc.), and test jobs, listeners, and scheduled logic directly in their own test files. Verify changes with real tests rather than throwaway scripts, and do not test framework behavior itself.
+Services: `app`, `market_worker` (`market:ingest`), `scheduler` (`schedule:work`), `postgres`, `redis`; dev `queue` (`queue:work`) & `autopilot` (`autopilot:run`) use `--profile workers`.
+<!-- AGENTS-GENERATED:END -->
 
-## Skills
+## Docs Map (Read Before Deep Exploration)
 
-Load the relevant skill under `.agents/skills/` when working on these areas:
+| Doc | Read When... |
+| :--- | :--- |
+| [docs/INDEX.md](docs/INDEX.md) | Finding any doc, ADR, guide, contract, or spec |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Tracing C4 topology, workers, exchange layers, or `/ws` + Redis flows |
+| [docs/GLOSSARY.md](docs/GLOSSARY.md) | Mapping domain terms (Anti-FOMO, Algo order, Vault v2, CB) to code |
+| [docs/contracts/schema.sql](docs/contracts/schema.sql) | Checking exact PG 17 / TimescaleDB DDL, CHECKs, or indexes |
+| [docs/contracts/openapi.yaml](docs/contracts/openapi.yaml) | Checking `/api/v1/*` routes, auth, or JSON envelope contracts |
+| [docs/adr/README.md](docs/adr/README.md) | Checking architectural trade-offs before refactoring |
+| [docs/guides/local-dev.md](docs/guides/local-dev.md) | Setting up Docker dev, env keys, seeding, or E2E |
+| [docs/guides/adding-a-feature.md](docs/guides/adding-a-feature.md) | Building a vertical slice (migration, model, action, handler, page, test) |
+| [DESIGN.md](DESIGN.md) | Styling UI or `/chart` with Obsidian Nebula tokens |
 
-- `writing-laravel-rust-apps` — Locating version-matched framework docs, application structure, resource handlers, action functions, and Rust style.
-- `database-and-models` — Models, typed queries, relationships, forward-only migrations, schema builder, and factories.
-- `validation-and-input` — Typed request bodies (`Valid<T>`), query structs (`Query<T>`), authorization hooks, and custom rules.
-- `auth-and-authorization` — Session/request authentication, auth pages, `#[policy]` structs, and permission checks.
-- `queues-and-workflows` — Queued jobs, durable workflows, events, listeners, and scheduled tasks.
-- `testing-laravel-rust-apps` — Writing feature tests, database/factory/seeder setup, faking subsystems, and testing jobs and scheduled code directly.
-- `inertia-frontend` — Building Inertia v3 + React + TypeScript pages, forms, shared props, and Vite Plus assets.
+## Key Locations
+
+- Bootstrap, middleware & startup guards: `src/app.rs`, `src/config/services.rs`
+- Routes & `/ws` hub: `src/routes/web.rs`, `src/routes/api.rs`, `src/http/handlers/ws.rs`
+- 3-layer exchange connectors: `src/exchange/` (`traits.rs`, `connectors/binance/`, `connectors/mock.rs`)
+- Vault & risk guards: `src/services/crypto_vault.rs`, `src/services/anti_fomo.rs`, `src/services/redis_risk.rs`
+
+## Gotchas & Boundaries
+
+- **Always** check `laravel-rust` docs via `.agents/skills/writing-laravel-rust-apps/SKILL.md` (reason: `laravel-rust 0.1` APIs differ from Laravel PHP).
+- **Always** use `rust_decimal::Decimal` for prices, qty, margin, fees, PnL (reason: floats cause rounding bugs).
+- **Always** enforce tenant `#[policy]` returning `404` on cross-tenant access and Redis locks (`src/services/redis_lock.rs`) before mutating trade state (reason: prevents IDOR and double-execution races).
+- **Never** use `src/routes/channels.rs` for live updates (reason: unused starter stub; all live broadcasts use `GET /ws` + Redis Pub/Sub `CandlePubSubHub`).
+- **Never** force-switch Binance `dualSidePosition` or store `can_withdraw = TRUE` keys (reason: CM-UM `-4067`/`-4068` errors and non-custodial vault invariant).
+- **Never** read `.env` values or invoke office MCPs (`odoo-18-*`, `django-lokal`, `postgres-*`) (reason: secret hygiene and personal/office isolation).
+- **Ask First** before destructive DB resets, changing `CryptoVault` v2 crypto params, or production deploys.
+
+## Framework Skills (`.agents/skills/`)
+
+`writing-laravel-rust-apps`, `database-and-models`, `validation-and-input`, `auth-and-authorization`, `queues-and-workflows`, `testing-laravel-rust-apps`, `inertia-frontend`.

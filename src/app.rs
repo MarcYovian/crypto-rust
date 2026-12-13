@@ -6,11 +6,16 @@ use crate::exchange::ConnectorRegistry;
 use crate::http::middleware::{HandleInertiaRequests, SecurityHeadersMiddleware, TraceIdMiddleware};
 use crate::models::User;
 use crate::routes;
+use crate::services::redis_ns::RedisNamespace;
 
 pub fn configure() -> ApplicationBuilder {
     Application::configure()
         .with_migrations(laravel::db::migrations!("database/migrations"))
         .with_schema(laravel::db::schema!("database/schema"))
+        .with_config(|config, env| {
+            let explicit = env.get::<String>("REDIS_KEY_PREFIX");
+            config.set(RedisNamespace::from_env(config.app.env.as_str(), explicit.as_deref()));
+        })
         .with_services(|app| {
             app.instance(ConnectorRegistry::new());
         })

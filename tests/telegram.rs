@@ -4,6 +4,7 @@ use app::models::{
     ExchangeAccount, ExchangeCredentialSecret, TradeEvent, User, UserTelegramIdentity, UserTelegramIdentityPolicy,
     UserTradingProfile,
 };
+use app::services::redis_ns;
 use app::services::telegram as telegram_service;
 use app::testing::TEST_TELEGRAM_WEBHOOK_SECRET;
 use laravel::auth::Access;
@@ -241,7 +242,7 @@ async fn api_link_token_links_web_user_once(app: Application) -> laravel::Result
     assert_eq!(token.len(), 32);
     assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
 
-    let stored_user_id = redis::get(format!("tg:link:{token}")).await?;
+    let stored_user_id = redis::get(redis_ns::key(&format!("tg:link:{token}"))).await?;
     assert_eq!(stored_user_id.as_deref(), Some(user.id.to_string().as_str()));
 
     let tg_user_id = unique_tg_id();
@@ -261,7 +262,7 @@ async fn api_link_token_links_web_user_once(app: Application) -> laravel::Result
         .assert_status(200)
         .assert_json_path("data.status", "QUEUED");
 
-    assert!(redis::get(format!("tg:link:{token}")).await?.is_none());
+    assert!(redis::get(redis_ns::key(&format!("tg:link:{token}"))).await?.is_none());
 
     let identity = UserTelegramIdentity::find_or_fail(user.id).await?;
     assert_eq!(identity.telegram_user_id, tg_user_id);
@@ -670,7 +671,7 @@ async fn web_profile_telegram_link_token_and_unlink_parity_work(app: Application
     assert_eq!(token.len(), 32);
     assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
 
-    let stored_user_id = redis::get(format!("tg:link:{token}")).await?;
+    let stored_user_id = redis::get(redis_ns::key(&format!("tg:link:{token}"))).await?;
     assert_eq!(stored_user_id.as_deref(), Some(user.id.to_string().as_str()));
 
     // Link identity via webhook /start <token>

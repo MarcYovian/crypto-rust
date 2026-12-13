@@ -16,6 +16,7 @@ use crate::exchange::registry::ConnectorRegistry;
 use crate::models::{Trade, User, UserTelegramIdentity, UserTradingProfile};
 use crate::services::crypto_vault::{CryptoVault, EncryptedCredentials, SecretString};
 use crate::services::position_sizer::PositionSizerError;
+use crate::services::redis_ns;
 use crate::services::telegram as tg;
 
 const MENU_STATUS: &str = "📊 Status & Saldo";
@@ -824,11 +825,11 @@ async fn clear_state(user_id: u64) -> laravel::Result<()> {
 }
 
 fn state_key(user_id: u64) -> String {
-    format!("tg:state:{user_id}")
+    redis_ns::key(&format!("tg:state:{user_id}"))
 }
 
 fn onboarding_key(user_id: u64) -> String {
-    format!("onboarding:key:{user_id}")
+    redis_ns::key(&format!("onboarding:key:{user_id}"))
 }
 
 fn is_command(command: &str, name: &str) -> bool {

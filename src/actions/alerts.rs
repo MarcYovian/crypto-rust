@@ -12,6 +12,7 @@ use rust_decimal::Decimal as RustDecimal;
 use serde::Serialize;
 
 use crate::models::{Instrument, PriceAlert, User};
+use crate::services::redis_ns;
 
 pub const ALLOWED_CONDITIONS: [&str; 3] = ["crossing_up", "crossing_down", "crossing"];
 pub const ALERTS_RELOAD_CHANNEL: &str = "alerts:reload";
@@ -252,7 +253,11 @@ async fn find_dto(alert_id: Uuid) -> laravel::Result<Option<PriceAlertDto>> {
 
 async fn publish_alerts_reload() {
     let result = match redis::default_connection() {
-        Ok(connection) => connection.publish(ALERTS_RELOAD_CHANNEL, "reload").await,
+        Ok(connection) => {
+            connection
+                .publish(&redis_ns::channel(ALERTS_RELOAD_CHANNEL), "reload")
+                .await
+        }
         Err(err) => Err(err),
     };
 

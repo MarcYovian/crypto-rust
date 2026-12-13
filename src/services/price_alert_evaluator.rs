@@ -17,6 +17,7 @@ use tokio::sync::Notify;
 use crate::actions::alerts::ALERTS_RELOAD_CHANNEL;
 use crate::models::UserTelegramIdentity;
 use crate::services::binance_market_stream::TickerSnapshot;
+use crate::services::redis_ns;
 
 #[derive(Clone, Debug)]
 struct CachedPriceAlert {
@@ -119,7 +120,7 @@ impl PriceAlertEvaluator {
 
             while !shutdown.is_requested() {
                 let subscription = match redis::default_connection() {
-                    Ok(connection) => match connection.subscribe(ALERTS_RELOAD_CHANNEL).await {
+                    Ok(connection) => match connection.subscribe(redis_ns::channel(ALERTS_RELOAD_CHANNEL)).await {
                         Ok(subscription) => {
                             backoff_secs = 1;
                             Some(subscription)
@@ -287,7 +288,7 @@ async fn trigger_alert(alert: &CachedPriceAlert, curr_price: Decimal) -> laravel
         triggered_at: now,
     };
 
-    let channel = format!("alert:user:{}", alert.user_id);
+    let channel = redis_ns::channel(&format!("alert:user:{}", alert.user_id));
     if let Err(err) = publish_alert(&channel, &event).await {
         tracing::warn!(error = %err, channel, "Failed to publish triggered price alert");
     }

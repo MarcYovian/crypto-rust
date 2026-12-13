@@ -5,11 +5,14 @@ import {
     CandlestickChartIcon,
     CloseIcon,
     DashboardIcon,
+    DatabaseIcon,
     KeyIcon,
+    LayersIcon,
     LogOutIcon,
     NebulaLogoIcon,
     ShieldIcon,
     UserIcon,
+    ZapIcon,
 } from '@/components/Icons';
 import type { SharedPageProps } from '@/types';
 
@@ -28,6 +31,9 @@ interface NavItem {
 
 const NAV_ITEMS: NavItem[] = [
     { label: 'Dashboard', href: '/dashboard', icon: DashboardIcon },
+    { label: 'Signals', href: '/signals', icon: ZapIcon },
+    { label: 'Trades', href: '/trades', icon: LayersIcon },
+    { label: 'Market Data', href: '/market-data', icon: DatabaseIcon },
     { label: 'Chart', href: '/chart', icon: CandlestickChartIcon },
     { label: 'Risk & Settings', href: '/risk', icon: ShieldIcon },
     { label: 'Credentials', href: '/credentials', icon: KeyIcon },

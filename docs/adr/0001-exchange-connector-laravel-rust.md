@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Tanggal:** 2026-12-04
 - **Pengambil Keputusan:** Principal Technical Product Manager & Core Engineering Team
-- **Cakupan:** `/home/yann/apps/repos/crypto-rust` (menggantikan `/home/yann/apps/repos/crypto-bot-v2`)
+- **Cakupan:** `crypto-rust` (menggantikan legacy `crypto-bot-v2`)
 
 ---
 
@@ -20,7 +20,7 @@ Sistem produksi sebelumnya, `crypto-bot-v2`, dibangun menggunakan Python 3.12, F
 3. **Keterbatasan Runtime & Concurrency Python:** Uvicorn berjalan single-worker (`--workers 1`) karena polling/dispatcher Telegram in-process, ditambah batas Python GIL serta overhead runtime untuk ribuan stream WebSocket dan komputasi kriptografi/desimal.
 4. **Ketiadaan Web Dashboard:** `crypto-bot-v2` hanya memiliki antarmuka Telegram (Web UI ditunda ke post-MVP), sementara operator membutuhkan dashboard desktop untuk inspeksi posisi, audit trail, manajemen kredensial, dan market data analytics (`market_instruments`, `market_candles`, `market_funding_rates`, `market_open_interest`, `market_data_issues`).
 
-Repositori target `/home/yann/apps/repos/crypto-rust` telah di-scaffold menggunakan **`laravel-rust 0.1.5`** (Rust `1.100.1`, Edition 2024, Tokio/Axum, PostgreSQL 17, Redis 7, Inertia v3 + React 19 + TypeScript + Tailwind CSS v4) dengan workflow Docker-native.
+Repositori target `crypto-rust` telah di-scaffold menggunakan **`laravel-rust 0.1.5`** (Rust `1.100.1`, Edition 2024, Tokio/Axum, PostgreSQL 17, Redis 7, Inertia v3 + React 19 + TypeScript + Tailwind CSS v4) dengan workflow Docker-native.
 
 ---
 
@@ -102,6 +102,7 @@ Kami memutuskan untuk membangun **`crypto-rust`** sebagai rewrite bersih di atas
 ---
 
 ## 6. Dokumen Terkait
-- [PRD.md](./PRD.md) - Spesifikasi kebutuhan produk dan SLA.
-- [ARCHITECTURE.md](./ARCHITECTURE.md) - Detail kontrak trait connector, pipeline, matriks OpenAPI 3.0.2, dan topologi runtime.
-- [DATA_AND_API_SPEC.md](./DATA_AND_API_SPEC.md) - Blueprint skema PostgreSQL 17, endpoint REST/Inertia, dan kontrak webhook Telegram.
+- [ARCHITECTURE.md](../ARCHITECTURE.md) - Topologi C4, kontrak trait connector, pipeline, dan runtime workers.
+- [contracts/schema.sql](../contracts/schema.sql) & [contracts/openapi.yaml](../contracts/openapi.yaml) - Kontrak mesin PostgreSQL 17 & REST API.
+- [specs/PRD.md](../specs/PRD.md) - Spesifikasi kebutuhan produk dan SLA.
+- [specs/DATA_AND_API_SPEC.md](../specs/DATA_AND_API_SPEC.md) - Detail Redis keyspace, kontrak webhook Telegram, dan desain ERD.

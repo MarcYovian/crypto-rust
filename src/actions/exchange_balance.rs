@@ -14,6 +14,7 @@ use crate::exchange::{
 };
 use crate::models::{Exchange, ExchangeAccount};
 use crate::services::crypto_vault::VaultError;
+use crate::services::redis_ns;
 
 const BALANCE_CACHE_TTL_SECS: i64 = 15;
 const INCOME_PAGE_LIMIT: u32 = 1000;
@@ -469,7 +470,7 @@ fn build_position_dtos(raw_positions: Vec<PositionInfo>) -> Vec<ExchangePosition
 }
 
 fn balance_cache_key(user_id: u64, account_id: Uuid, period: PnlPeriod) -> String {
-    format!("exchange_balance:{user_id}:{account_id}:{}", period.as_str())
+    redis_ns::key(&format!("exchange_balance:{user_id}:{account_id}:{}", period.as_str()))
 }
 
 async fn read_cached_balance(cache_key: &str) -> Option<ExchangeBalanceDataDto> {

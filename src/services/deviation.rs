@@ -10,6 +10,7 @@ use crate::exchange::errors::ExchangeError;
 use crate::exchange::traits::ExchangeConnector;
 use crate::exchange::types::{ExchangeProvider, OrderType};
 use crate::services::binance_market_stream::TickerSnapshot;
+use crate::services::redis_ns;
 use crate::services::signal_parser::SignalSide;
 
 pub const TICKER_CACHE_TTL_SECS: i64 = 120;
@@ -69,11 +70,15 @@ pub enum DeviationError {
 }
 
 pub fn ticker_cache_key(provider: ExchangeProvider, symbol: &str) -> String {
-    format!("ticker:{}:{}", provider.as_str(), symbol.trim().to_ascii_uppercase())
+    redis_ns::key(&format!(
+        "ticker:{}:{}",
+        provider.as_str(),
+        symbol.trim().to_ascii_uppercase()
+    ))
 }
 
 pub fn binance_ticker_snapshot_key(symbol: &str) -> String {
-    format!("ticker:{}", symbol.trim().to_ascii_uppercase())
+    redis_ns::key(&format!("ticker:{}", symbol.trim().to_ascii_uppercase()))
 }
 
 pub fn current_epoch_ms() -> i64 {

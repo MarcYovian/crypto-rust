@@ -1,9 +1,9 @@
 # Product Requirements Document (PRD) - `crypto-rust`
 
 - **Versi Dokumen:** 1.2.0
-- **Status:** Active Implementation (M1-M4 + `/chart` Selesai: Foundations, Obsidian Pro Terminal Phases 1-4, Exchange Connector, Execution/Autopilot, & Stream/Telegram/MarketData; M5 Web Integration, E2E QA & Cutover Berjalan)
-- **Target Repositori:** `/home/yann/apps/repos/crypto-rust`
-- **Legacy Baseline:** `/home/yann/apps/repos/crypto-bot-v2` (Python 3.12 / FastAPI / aiogram 3)
+- **Status:** Active Implementation (M1-M5 Web & E2E Selesai; tersisa WBS-5.6..5.8 Testnet Soak, Shadow Run & Production Cutover)
+- **Target Repositori:** `crypto-rust`
+- **Legacy Baseline:** `crypto-bot-v2` (Python 3.12 / FastAPI / aiogram 3)
 - **Platform Target:** `laravel-rust 0.1`, Rust (Edition 2024), Tokio/Axum 0.8 (REST + WebSocket `/ws`), TimescaleDB (PostgreSQL 17), Redis 7, Inertia v3 + React 19 + TypeScript + Tailwind CSS v4 + `lightweight-charts 5.3` (Docker-only workflow)
 - **Exchange Primer:** Binance Futures (USDⓈ-M) OpenAPI 3.0.2 (melalui Pluggable Exchange Connector Architecture)
 - **Tanggal:** 2026-12-08
@@ -17,7 +17,7 @@
 Platform ini menyelesaikan masalah eksekusi sinyal futures secara manual (latensi copy-paste, kesalahan kalkulasi lot, FOMO chasing, dan kegagalan manajemen profit bertahap) sekaligus menyatukan dua antarmuka pengguna dalam satu sistem terintegrasi:
 1. **Telegram Bot (Zero-Slash UI):** Untuk ingesti sinyal cepat dari channel VIP, preview kalkulasi risiko real-time, approval 1-tap dengan distributed lock, dan notifikasi lifecycle posisi 24/7.
 2. **Web Dashboard & Obsidian Pro Charting Terminal (Inertia v3 + React 19 + Tailwind CSS v4):** Antarmuka desktop/mobile modern untuk manajemen kredensial multi-exchange terenkripsi, kontrol risiko/circuit breaker, linking Telegram, serta terminal charting real-time full-viewport (`/chart`) berbasis TimescaleDB + `lightweight-charts` dengan indikator Web Worker, canvas drawing tools, multi-watchlist, price alerts, dan Bar Replay.
-3. *(Dalam Pengembangan M3-M5)* Monitoring portofolio trade live, inspeksi order regular/algo & audit trail eksekusi sinyal otomatis.
+3. **Web Monitoring & Trade Operations (`/signals`, `/trades`, `/trades/{id}`, `/market-data`):** Monitoring portofolio trade live, inspeksi order `REGULAR` vs `ALGO_CONDITIONAL`, audit trail eksekusi sinyal otomatis, serta funding rate, open interest, dan `market_data_issues`.
 
 Di lapisan integrasi exchange, `crypto-rust` mengadopsi **Pluggable 3-Layer Exchange Connector Architecture** (terinspirasi dari pola `odoo18_gateway` yang dimodernisasi untuk async Rust dengan `rust_decimal`) serta menghadirkan **kepatuhan penuh terhadap Binance Futures (USDⓈ-M) OpenAPI 3.0.2** untuk menutup seluruh celah krusial yang ditemukan pada implementasi `crypto-bot-v2`.
 
@@ -33,7 +33,7 @@ Trader ritel maupun semi-profesional yang mengikuti channel sinyal futures (sepe
 4. **Ketiadaan Disiplin Exit 24/7:** Eksekusi multi-stage profit taking (50% di TP1 + pindah SL ke Break-Even Price, 30% di TP2 + trailing SL ke TP1, 20% runner di TP3) sulit dijaga secara manual ketika trader tidur atau bekerja.
 
 ### 2.2 Celah Kritis pada Legacy `crypto-bot-v2` (Technical Debt & OpenAPI Gaps)
-Hasil audit langsung terhadap kode `crypto-bot-v2` (`/home/yann/apps/repos/crypto-bot-v2`) menemukan keterbatasan struktural dan bug kepatuhan Binance yang berisiko di produksi:
+Hasil audit langsung terhadap kode legacy `crypto-bot-v2` menemukan keterbatasan struktural dan bug kepatuhan Binance yang berisiko di produksi:
 
 | Kategori | Temuan pada `crypto-bot-v2` | Dampak di Produksi |
 | :--- | :--- | :--- |
@@ -67,7 +67,7 @@ Hasil audit langsung terhadap kode `crypto-bot-v2` (`/home/yann/apps/repos/crypt
 - **Unified Tenant Identity:** Setiap pengguna diwakili oleh record tunggal di tabel `users` (mendukung autentikasi sesi Web Laravel via email/password sekaligus binding unik ke `telegram_user_id` untuk interaksi Telegram Bot).
 - **Multi-Provider Credentials:** Satu tenant dapat menghubungkan kredensial per `exchange_provider` (contoh: `BINANCE_FUTURES`, dan di fase lanjut `BYBIT_LINEAR`, `OKX_SWAP`) dengan dukungan mode `testnet` dan `mainnet`.
 - **Zero-Trust Tenant Isolation:**
-  - Seluruh tabel domain (`user_api_credentials`, `signals`, `trades`, `orders`, `daily_risk_ledgers`, `trade_events`) terikat ke `user_id`.
+  - Seluruh tabel domain (`exchange_accounts`, `exchange_credential_secrets`, `signals`, `trades`, `orders`, `daily_risk_ledgers`, `trade_events`) terikat ke `user_id`.
   - Otorisasi menggunakan Laravel `#[policy]` pada setiap resource handler; akses lintas-tenant mengembalikan `404 Not Found` agar tidak membocorkan eksistensi ID.
   - Ciphertext kredensial mengikat `user_id` sebagai Additional Authenticated Data (AAD) pada AES-256-GCM sehingga pemindahan ciphertext antar tenant gagal secara kriptografis.
 - **Non-Custodial Primacy:** Sistem tidak pernah menyimpan dana pengguna dan **wajib menolak** API key yang memiliki izin withdrawal (`enableWithdrawals == true`) atau tidak memiliki izin Futures/Trading.
@@ -120,9 +120,9 @@ Konvensi modalitas mengikuti **RFC 2119** (`MUST`, `SHOULD`, `MAY`, `MUST NOT`) 
 | **FR-16** | Execution engine **MUST** mengatur margin type & leverage, mengirim entry order (`MARKET` atau `LIMIT GTC`) dengan `client_order_id` deterministik, dan jika langsung `FILLED`, dalam transaksi eksekusi yang sama segera memasang protective stop (`STOP_MARKET`, `reduceOnly=true`, dikirim via `algoOrder` di Binance) untuk 100% posisi. Jika pemasangan protective stop awal gagal, sistem **MUST** langsung mengeksekusi emergency market flatten agar tidak pernah ada posisi terbuka tanpa SL. | **P0** |
 | **FR-17** | Untuk entry `LIMIT` yang belum terisi (`WAITING_ENTRY`), autopilot worker **MUST** memantau fill via private User Data Stream (`ORDER_TRADE_UPDATE`) dan polling cadangan (`5 detik`), serta membatalkan/menolak setup jika order expired/canceled di exchange tanpa fill. | **P0** |
 | **FR-18** | 24/7 Autopilot Lifecycle FSM (selalu dijalankan di bawah Redis `lock:trade:lifecycle:{trade_id}`) **MUST** mengelola tangga Take Profit `50/30/20` (sisa pembulatan `stepSize` dialokasikan ke TP3): | **P0** |
-| | - **TP1 Hit:** Market-close 50% (reduce-only), batalkan SL lama, pasang `BEP_SL` pada harga break-even (`entry +/- BEP_FEE_BUFFER_PCT 0.08%`, tick-rounded), ubah status ke `TP1_HIT`. | |
-| | - **TP2 Hit:** Market-close 30% (reduce-only), batalkan `BEP_SL`, pasang `TRAILING_SL` di level `TP1`, ubah status ke `TP2_HIT`. | |
-| | - **TP3 Hit:** Market-close sisa 20% (reduce-only), batalkan seluruh sisa open order (regular + algo), hitung net realized PnL (setelah taker fee) & ROI %, tutup trade ke `CLOSED` (`TP1_TP2_TP3`), kirim laporan performa. | |
+| | - **TP1 Hit:** Market-close 50% (reduce-only), batalkan SL lama, pasang `BEP_SL` pada harga break-even (`entry +/- BEP_FEE_BUFFER_PCT 0.08%`, tick-rounded), ubah status trade ke `PARTIALLY_CLOSED` (target TP1 ditandai `FILLED` di `trade_targets`). | |
+| | - **TP2 Hit:** Market-close 30% (reduce-only), batalkan `BEP_SL`, pasang `TRAILING_SL` di level `TP1`, pertahankan status trade `PARTIALLY_CLOSED` (target TP2 ditandai `FILLED` di `trade_targets`). | |
+| | - **TP3 Hit:** Market-close sisa 20% (reduce-only), batalkan seluruh sisa open order (regular + algo), hitung net realized PnL (setelah taker fee) & ROI %, tutup trade ke `CLOSED` (`exit_reason = 'ALL_TARGETS_HIT'`), kirim laporan performa. | |
 | | - **SL / BEP_SL / TRAILING_SL Hit:** Deteksi via `ALGO_UPDATE` / `ORDER_TRADE_UPDATE` (atau SL fallback buffer `0.15%` di mark price monitor), batalkan seluruh open order terkait, catat realized PnL ke ledger risiko, ubah status ke `SL_HIT`. | |
 | **FR-19** | Sistem **MUST** menjalankan shared public Mark Price WebSocket (`!markPrice@arr@1s`) dan per-tenant isolated User Data Stream (`listenKey` keep-alive setiap 25-30 menit, auto-reconnect < 3s). Reconciliation loop periodik (setiap 60 detik) dan perintah one-shot CLI (`laravel autopilot:reconcile`) **MUST** menyinkronkan regular + algo open orders, memasang ulang SL jika terdeteksi hilang di exchange, dan menyelesaikan (`MANUAL_CLOSE`) posisi yang ditutup manual di luar sistem. | **P0** |
 | **FR-20** | Sistem **MUST** menyediakan Emergency Close (`POST /trades/{id}/emergency-close` di Web/API dan tombol inline di Telegram) untuk menutup 100% sisa posisi di market dan membatalkan seluruh order regular maupun algo yang masih terbuka. | **P0** |
@@ -131,7 +131,7 @@ Konvensi modalitas mengikuti **RFC 2119** (`MUST`, `SHOULD`, `MAY`, `MUST NOT`) 
 
 | ID | Kebutuhan Fungsional (RFC 2119) | Prioritas |
 | :--- | :--- | :---: |
-| **FR-21** | Sistem **MUST** mencatat realized PnL ke tabel `daily_risk_ledgers` (PostgreSQL) dan mengakumulasi realized loss pada jendela 24 jam berjalan di Redis Sorted Set (`user_losses:{user_id}`). Ketika kumulatif rugi >= `daily_loss_limit_pct` (default `5.00%`), status tenant **MUST** berubah menjadi `CIRCUIT_BREAKER_LOCKED`, approval sinyal baru ditolak (`403 CIRCUIT_BREAKER_ACTIVE`), posisi terbuka tetap terlindungi, dan notifikasi darurat dikirim. | **P0** |
+| **FR-21** | Sistem **MUST** mencatat realized PnL ke tabel `daily_risk_ledgers` (PostgreSQL) dan mengakumulasi realized loss pada jendela 24 jam berjalan di Redis Sorted Set (`user_losses:{exchange_account_id}`). Ketika kumulatif rugi >= `daily_loss_limit_pct` (default `5.00%`), status `exchange_accounts.circuit_breaker_status` **MUST** berubah menjadi `LOCKED`, approval sinyal baru ditolak (`403 CIRCUIT_BREAKER_ACTIVE`), posisi terbuka tetap terlindungi, dan notifikasi darurat dikirim. | **P0** |
 | **FR-22** | Sistem **MUST** mengaktifkan kembali tenant secara otomatis setelah cooldown 24 jam berakhir (via janitor / scheduler), dan menyediakan manual reset override via API/Web/Telegram yang **MUST** mensyaratkan konfirmasi eksplisit (`confirm: true`) serta mencatat event `CIRCUIT_BREAKER_RESET` di `trade_events`. | **P0** |
 
 ### 4.7 Module G: Market Data Ingestion & Web Dashboard (Inertia v3 + React 19)
@@ -140,7 +140,7 @@ Konvensi modalitas mengikuti **RFC 2119** (`MUST`, `SHOULD`, `MAY`, `MUST NOT`) 
 | :--- | :--- | :---: |
 | **FR-23** | Sistem **SHOULD** menyediakan pipeline ingesti market data multi-provider untuk `instruments` (sync filter & precision trading perluasan M3 pada katalog M-Chart), `candles_1m` (hypertable TimescaleDB OHLCV beserta 9 continuous aggregates), `market_funding_rates`, dan `market_open_interest`, serta mendeteksi dan mencatat anomali data di `market_data_issues` (gap waktu, spike tidak wajar, volume nol). | **P1** |
 | **FR-24** | Sistem **SHOULD** menyediakan Web Dashboard berbasis **Inertia v3 + React 19 + TypeScript + Tailwind CSS v4** dengan halaman terstruktur: Dashboard Overview (live active exchange balance USDT, unrealized PnL, gross & net realized PnL `24h`/`7d`/`30d`, active exchange positions, equity, active trades, 24h risk gauge, stream health), Signal Ingestion & History, Trade Lifecycle Detail (orders regular & algo + audit timeline), Risk & Circuit Breaker Panel, Credential Vault Manager, dan Market Data Explorer. | **P1 (Done)** |
-| **FR-25** | Web Dashboard **SHOULD** menerima pembaruan real-time atas status trade, harga mark, dan alert circuit breaker melalui channel broadcast (`src/routes/channels.rs`) tanpa perlu refresh halaman manual. | **P1** |
+| **FR-25** | Web Dashboard **SHOULD** menerima pembaruan real-time atas status trade, harga mark, dan alert circuit breaker melalui Axum WebSocket Hub (`GET /ws`, `CandlePubSubHub` + Redis Pub/Sub `trade:user:{uid}`, `risk:user:{uid}`, `alert:user:{uid}`) tanpa perlu refresh halaman manual. | **P1 (Done)** |
 | **FR-26** | Telegram Bot **MUST** tetap menerapkan **Zero-Slash Navigation Policy** (`/start` satu-satunya slash command), menggunakan persistent Reply Keyboard + Inline Keyboards dengan tombol `[Back]` dan `[Cancel]` di setiap alur modal. | **P0** |
 
 ### 4.8 Module H: Obsidian Pro Charting Terminal (`/chart`) [Implemented: Phase 1-4]
@@ -174,7 +174,7 @@ Scenario: Penolakan API Key yang memiliki izin withdrawal
   When sistem memanggil BinanceConnector::verify_credentials()
   And endpoint API restrictions mengembalikan enableWithdrawals = true
   Then sistem menolak pendaftaran dengan error code "WITHDRAWAL_PERMISSION_NOT_ALLOWED" (HTTP 403)
-  And tidak ada baris yang disimpan ke tabel "user_api_credentials"
+  And tidak ada baris yang disimpan ke tabel "exchange_accounts" maupun "exchange_credential_secrets"
   And buffer plaintext API key/secret di memori langsung di-zeroize
   And jika via Telegram, pesan berisi secret sudah terhapus dalam < 500 ms
 ```
@@ -241,7 +241,7 @@ Scenario: Circuit breaker mengunci akun saat loss 24 jam mencapai batas
   Given tenant dengan starting_equity "10000.00" USDT dan daily_loss_limit_pct "5.00%"
   And akumulasi loss realisasi dalam 24 jam terakhir di Redis dan PostgreSQL adalah "350.00" USDT
   When sebuah posisi tertutup di Stop-Loss dengan net loss tambahan "-160.00" USDT (total 5.10%)
-  Then RiskService memperbarui status user menjadi "CIRCUIT_BREAKER_LOCKED" dan menyetel cooldown 24 jam di Redis
+  Then RiskService memperbarui status `exchange_accounts.circuit_breaker_status` menjadi "LOCKED" dan menyetel cooldown 24 jam di Redis
   And event "CIRCUIT_BREAKER_TRIPPED" tercatat di "trade_events"
   And semua percobaan approval baru ditolak dengan "CIRCUIT_BREAKER_ACTIVE" (HTTP 403) hingga cooldown habis atau di-reset manual dengan confirm=true
 ```

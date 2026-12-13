@@ -1,11 +1,14 @@
 use laravel::redis;
 
+use crate::services::redis_ns;
+
 pub async fn acquire_lock(key: &str, ttl_secs: u64) -> laravel::Result<Option<String>> {
+    let key = redis_ns::key(key);
     let token = laravel::str::uuid().to_string();
     let conn = redis::default_connection()?;
     let reply: Option<String> = conn
         .command("SET")
-        .arg(key)
+        .arg(&key)
         .arg(&token)
         .arg("NX")
         .arg("EX")
@@ -16,6 +19,7 @@ pub async fn acquire_lock(key: &str, ttl_secs: u64) -> laravel::Result<Option<St
 }
 
 pub async fn release_lock(key: &str, token: &str) -> laravel::Result<bool> {
+    let key = redis_ns::key(key);
     let deleted: i64 = redis::default_connection()?
         .eval(
             r#"
@@ -26,7 +30,7 @@ pub async fn release_lock(key: &str, token: &str) -> laravel::Result<bool> {
             end
             "#,
         )
-        .key(key)
+        .key(&key)
         .arg(token)
         .await?;
 
@@ -40,21 +44,22 @@ pub(crate) async fn release_lock_quietly(key: &str, token: &str) {
 }
 
 pub(crate) async fn key_exists(key: &str) -> bool {
-    redis::exists(key).await.unwrap_or(false)
+    redis::exists(redis_ns::key(key)).await.unwrap_or(false)
 }
 
 pub(crate) async fn set_flag(key: &str, ttl_secs: u64) {
+    let key = redis_ns::key(key);
     let Ok(conn) = redis::default_connection() else {
         return;
     };
     let result: laravel::Result<()> = conn
         .command("SET")
-        .arg(key)
+        .arg(&key)
         .arg("1")
         .arg("EX")
         .arg(ttl_secs.max(1))
         .await;
     if let Err(err) = result {
-        tracing::warn!(key, error = %err, "Failed setting Redis flag");
+        tracing::warn!(key = %key, error = %err, "Failed setting Redis flag");
     }
 }

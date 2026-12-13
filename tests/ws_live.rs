@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use app::models::User;
+use app::services::redis_ns;
 use futures_util::{SinkExt, StreamExt};
 use laravel::axum::http::Uri;
 use laravel::redis;
@@ -288,8 +289,12 @@ async fn ws_live_subscribe_unsubscribe_max_cap_injection_and_cross_user_isolatio
     });
 
     let conn = redis::default_connection()?;
-    let _: usize = conn.publish("candle:BTCUSDT:1m", candle_payload.to_string()).await?;
-    let _: usize = conn.publish("ticker:BTCUSDT", ticker_payload.to_string()).await?;
+    let _: usize = conn
+        .publish(&redis_ns::channel("candle:BTCUSDT:1m"), candle_payload.to_string())
+        .await?;
+    let _: usize = conn
+        .publish(&redis_ns::channel("ticker:BTCUSDT"), ticker_payload.to_string())
+        .await?;
 
     let mut received_public = Vec::new();
     for idx in 0..2 {
@@ -338,13 +343,13 @@ async fn ws_live_subscribe_unsubscribe_max_cap_injection_and_cross_user_isolatio
 
     let _: usize = conn
         .publish(
-            "candle:BTCUSDT:1m",
+            &redis_ns::channel("candle:BTCUSDT:1m"),
             json!({ "symbol": "BTCUSDT", "tf": "1m", "close": "99999.0" }).to_string(),
         )
         .await?;
     let _: usize = conn
         .publish(
-            "ticker:BTCUSDT",
+            &redis_ns::channel("ticker:BTCUSDT"),
             json!({ "symbol": "BTCUSDT", "mark_price": "99999.0" }).to_string(),
         )
         .await?;
@@ -427,7 +432,7 @@ async fn ws_live_subscribe_unsubscribe_max_cap_injection_and_cross_user_isolatio
 
     let _: usize = conn
         .publish(
-            "ticker:CAP64USDT",
+            &redis_ns::channel("ticker:CAP64USDT"),
             json!({ "symbol": "CAP64USDT", "mark_price": "1.234" }).to_string(),
         )
         .await?;
@@ -455,13 +460,22 @@ async fn ws_live_subscribe_unsubscribe_max_cap_injection_and_cross_user_isolatio
     });
 
     let _: usize = conn
-        .publish(&format!("alert:user:{}", user_b.id), user_b_alert.to_string())
+        .publish(
+            &redis_ns::channel(&format!("alert:user:{}", user_b.id)),
+            user_b_alert.to_string(),
+        )
         .await?;
     let _: usize = conn
-        .publish(&format!("trade:user:{}", user_b.id), user_b_trade.to_string())
+        .publish(
+            &redis_ns::channel(&format!("trade:user:{}", user_b.id)),
+            user_b_trade.to_string(),
+        )
         .await?;
     let _: usize = conn
-        .publish(&format!("risk:user:{}", user_b.id), user_b_risk.to_string())
+        .publish(
+            &redis_ns::channel(&format!("risk:user:{}", user_b.id)),
+            user_b_risk.to_string(),
+        )
         .await?;
 
     let mut received_b = Vec::new();
@@ -480,7 +494,10 @@ async fn ws_live_subscribe_unsubscribe_max_cap_injection_and_cross_user_isolatio
         "marker": "only-user-a-alert",
     });
     let _: usize = conn
-        .publish(&format!("alert:user:{}", user_a.id), user_a_alert.to_string())
+        .publish(
+            &redis_ns::channel(&format!("alert:user:{}", user_a.id)),
+            user_a_alert.to_string(),
+        )
         .await?;
 
     let first_a = next_text_json(&mut ws_a, "user_a own alert sentinel").await;
