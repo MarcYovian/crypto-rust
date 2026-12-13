@@ -143,9 +143,14 @@ jobs:
                   echo "[6/6] Verifying health endpoints..."
                   APP_PORT="$(awk -F= '/^APP_PORT=/{print $2}' .env 2>/dev/null | tr -d "\"'\r" || true)"
                   APP_PORT="${APP_PORT:-8095}"
+                  APP_HOST="$(awk -F= '/^APP_URL=/{sub(/^[^=]*=/, ""); print}' .env 2>/dev/null | tr -d "\"'\r" | sed -E 's#^[a-zA-Z]+://##; s#/.*$##' || true)"
+                  HOST_HEADER_ARGS=()
+                  if [ -n "${APP_HOST}" ]; then
+                      HOST_HEADER_ARGS=(-H "Host: ${APP_HOST}")
+                  fi
                   for i in $(seq 1 15); do
                       if curl -fsS "http://127.0.0.1:${APP_PORT}/up" >/dev/null \
-                          && curl -fsS "http://127.0.0.1:${APP_PORT}/api/v1/health/ready" >/dev/null; then
+                          && curl -fsS "${HOST_HEADER_ARGS[@]}" "http://127.0.0.1:${APP_PORT}/api/v1/health/ready" >/dev/null; then
                           echo "[OK] Health probes passed on 127.0.0.1:${APP_PORT}"
                           docker compose ps
                           docker image prune -f --filter "until=168h" >/dev/null || true
