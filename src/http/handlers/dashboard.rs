@@ -29,7 +29,7 @@ pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<
     let trading_profile = UserTradingProfile::find(user.id).await?;
     let telegram_identity = telegram::get_identity_summary_for_user(user.id).await?;
     let exchange_accounts = credentials::list_for_user(user.id).await?;
-    let (active_trades, _) = trades::list_for_user(user.id, Some("ACTIVE"), 1, 10).await?;
+    let (active_trades, _) = trades::list_for_user(user.id, Some("ACTIVE"), None, false, 1, 10).await?;
     let risk_statuses = risk::get_risk_status_for_user(user.id, None).await?;
     let worker_health = read_worker_health().await;
 

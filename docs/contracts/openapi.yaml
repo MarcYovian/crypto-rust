@@ -64,6 +64,85 @@ components:
                         message: { type: string }
                         details: { nullable: true }
                         trace_id: { type: string }
+        TradeTarget:
+            type: object
+            required:
+                [id, target_index, target_price, allocation_pct, planned_qty, executed_qty, status, sl_action_on_hit]
+            properties:
+                id: { type: string, format: uuid }
+                target_index: { type: integer }
+                target_price: { type: string }
+                allocation_pct: { type: string }
+                planned_qty: { type: string }
+                executed_qty: { type: string }
+                avg_fill_price: { type: string, nullable: true }
+                status: { type: string }
+                sl_action_on_hit: { type: string }
+                hit_at: { type: string, format: date-time, nullable: true }
+        TradeSummary:
+            type: object
+            required:
+                - id
+                - signal_id
+                - exchange_account_id
+                - instrument
+                - status
+                - side
+                - position_mode
+                - margin_mode
+                - leverage
+                - planned_entry
+                - stop_loss
+                - current_stop_loss
+                - lot_size
+                - remaining_qty
+                - initial_margin
+                - risk_amount_usdt
+                - risk_pct_snapshot
+                - realized_pnl
+                - total_fee_usdt
+                - net_roi_pct
+                - approval_expires_at
+                - created_at
+                - updated_at
+            properties:
+                id: { type: string, format: uuid }
+                signal_id: { type: string, format: uuid }
+                exchange_account_id: { type: string, format: uuid }
+                instrument:
+                    type: object
+                    required: [id, exchange_code, symbol]
+                    properties:
+                        id: { type: integer }
+                        exchange_code: { type: string }
+                        symbol: { type: string }
+                status: { type: string }
+                side: { type: string }
+                position_mode: { type: string }
+                margin_mode: { type: string }
+                leverage: { type: integer }
+                planned_entry: { type: string }
+                executed_entry: { type: string, nullable: true }
+                stop_loss: { type: string }
+                current_stop_loss: { type: string }
+                lot_size: { type: string }
+                remaining_qty: { type: string }
+                initial_margin: { type: string }
+                risk_amount_usdt: { type: string }
+                risk_pct_snapshot: { type: string }
+                realized_pnl: { type: string }
+                total_fee_usdt: { type: string }
+                net_roi_pct: { type: string }
+                exit_reason: { type: string, nullable: true }
+                approval_expires_at: { type: string, format: date-time }
+                opened_at: { type: string, format: date-time, nullable: true }
+                closed_at: { type: string, format: date-time, nullable: true }
+                created_at: { type: string, format: date-time }
+                updated_at: { type: string, format: date-time }
+                targets:
+                    type: array
+                    description: Optional take-profit targets ordered by target_index ASC when include_targets=true.
+                    items: { $ref: '#/components/schemas/TradeTarget' }
 
     responses:
         Ok:
@@ -298,10 +377,37 @@ paths:
     /api/v1/trades:
         get:
             tags: [Trades]
-            summary: List user trades with lifecycle statuses
+            summary: List user trades with lifecycle statuses (supports filtering by instrument_id and optional batch-loaded targets)
             security: [{ sessionCookie: [], csrfHeader: [] }]
+            parameters:
+                - name: status
+                  in: query
+                  schema: { type: string }
+                - name: instrument_id
+                  in: query
+                  schema: { type: integer }
+                - name: include_targets
+                  in: query
+                  schema: { type: boolean, default: false }
+                - name: page
+                  in: query
+                  schema: { type: integer, minimum: 1, default: 1 }
+                - name: limit
+                  in: query
+                  schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
             responses:
-                '200': { $ref: '#/components/responses/Ok' }
+                '200':
+                    description: Paginated list of trade summaries wrapped in standard envelope
+                    content:
+                        application/json:
+                            schema:
+                                allOf:
+                                    - $ref: '#/components/schemas/SuccessEnvelope'
+                                    - type: object
+                                      properties:
+                                          data:
+                                              type: array
+                                              items: { $ref: '#/components/schemas/TradeSummary' }
 
     /api/v1/trades/{id}:
         get:
