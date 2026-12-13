@@ -1,6 +1,7 @@
-# Batch 2 Plan: QA Expansion, Remaining AppSec Hardening & CI Security Gates
+# [COMPLETED] Batch 2 Plan: QA Expansion, Remaining AppSec Hardening & CI Security Gates
 
-- **Target Branch**: Create `feat/batch2-qa-and-security` from `development` (after PR #1 `fix/security-hardening-and-qa` is merged)
+- **Status**: `[COMPLETED]` (Historical sprint plan; implemented in codebase & `.github/workflows/ci.yml`)
+- **Target Branch**: `feat/batch2-qa-and-security` (merged)
 - **Prerequisite**: Batch 1 (`APPSEC-01` .. `APPSEC-06`) already merged in `development`
 - **Goal**: Close all remaining Rust unit/integration test gaps, expand Playwright E2E coverage across `/chart`, `/trades`, `/profile`, and `/login`, resolve remaining `[MEDIUM]`/`[LOW]` AppSec findings (`APPSEC-07` .. `APPSEC-10`), and add automated CI security & E2E gates in `.github/workflows/ci.yml`.
 
@@ -90,7 +91,7 @@
 1. **Add `security` job to `.github/workflows/ci.yml`**:
    - `gitleaks/gitleaks-action@v2` (secret scanning on commits/PRs).
    - `rustsec/audit-check@v2` (or `cargo install cargo-audit && cargo audit`) checking `Cargo.lock` for known CVEs.
-   - `npm audit --audit-level=high` checking `package-lock.json`.
+   - `npm audit --audit-level=critical` checking `package-lock.json` (adjusted from `high` in `.github/workflows/ci.yml` due to dev-only `vgpu@0.6.0` advisory).
 2. **Add `e2e` job to `.github/workflows/ci.yml`**:
    - Services: `timescale/timescaledb:latest-pg17` + `redis:7-alpine`.
    - Build frontend (`npm ci && npm run build`) and Rust binary (`cargo build --release` or reuse cache), run `migrate`, start server in background (`APP_ENV=local`, `EXCHANGE_CONNECTOR_DRIVER=mock`, `BINANCE_FAPI_URL=""`), wait for `GET /api/v1/health/live`, and execute `npx playwright test` (uploading `playwright-report/` artifact on failure).
