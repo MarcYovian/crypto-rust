@@ -9,6 +9,7 @@ use app::http::handlers::ws::CandlePubSubHub;
 use app::models::{ChartLayout, Instrument, LayoutIndicator, User};
 use app::services::binance_market_stream::{RedisCandlePayload, STREAM_SUBSCRIBE_CHANNEL};
 use app::services::kline_aggregator::{CandleBar, ChartTimeframe};
+use app::services::redis_ns;
 use laravel::db;
 use laravel::redis::{self, Commands};
 use laravel::stream::StreamExt;
@@ -342,7 +343,7 @@ async fn candles_endpoint_merges_redis_live_bar(app: Application) -> laravel::Re
             is_closed: false,
         },
     );
-    let key_1m = format!("live:{}:1m", instrument.ticker);
+    let key_1m = redis_ns::key(&format!("live:{}:1m", instrument.ticker));
     let payload_json = serde_json::to_string(&live_replace)?;
     let _: () = redis::default_connection()?
         .pipeline(|pipe| {
@@ -403,7 +404,7 @@ async fn candles_endpoint_merges_redis_live_bar(app: Application) -> laravel::Re
 
     // 5m live merge replacement + `to <= bucket_5m` pagination guard.
     let bucket_5m = now_secs.div_euclid(300) * 300;
-    let key_5m = format!("live:{}:5m", instrument.ticker);
+    let key_5m = redis_ns::key(&format!("live:{}:5m", instrument.ticker));
     let live_5m = RedisCandlePayload::from_bar(
         &instrument.ticker,
         ChartTimeframe::M5,
@@ -838,7 +839,7 @@ async fn candle_pubsub_hub_fans_out_redis_messages(app: Application) -> laravel:
     .to_string();
 
     let _: usize = redis::default_connection()?
-        .publish("candle:TESTPUBSUBBTCUSDT:1m", &payload)
+        .publish(&redis_ns::channel("candle:TESTPUBSUBBTCUSDT:1m"), &payload)
         .await?;
 
     let received_1 = tokio::time::timeout(std::time::Duration::from_secs(2), rx1.recv())
@@ -878,7 +879,7 @@ async fn candle_pubsub_hub_fans_out_redis_messages(app: Application) -> laravel:
     .to_string();
 
     let _: usize = redis::default_connection()?
-        .publish("ticker:TESTPUBSUBBTCUSDT", &ticker_payload)
+        .publish(&redis_ns::channel("ticker:TESTPUBSUBBTCUSDT"), &ticker_payload)
         .await?;
 
     let ticker_received = tokio::time::timeout(std::time::Duration::from_secs(2), ticker_rx.recv())
@@ -940,7 +941,9 @@ async fn candles_endpoint_hydrates_1m_from_binance_rest_and_flips_streaming() ->
         let instrument = Instrument::factory().binance().create().await?;
         assert!(!instrument.is_streaming);
 
-        let mut sub = redis::default_connection()?.subscribe(STREAM_SUBSCRIBE_CHANNEL).await?;
+        let mut sub = redis::default_connection()?
+            .subscribe(redis_ns::channel(STREAM_SUBSCRIBE_CHANNEL))
+            .await?;
 
         let to_ts = base_secs + 5 * 60;
         let url = format!(
@@ -1221,7 +1224,7 @@ async fn clear_instrument_sync_redis_keys() -> laravel::Result<()> {
         BINANCE_MISS_SYNC_COOLDOWN_KEY,
         BINANCE_SYNC_LOCK_KEY,
     ] {
-        let _: usize = conn.del(key).await?;
+        let _: usize = conn.del(redis_ns::key(key)).await?;
     }
     Ok(())
 }
@@ -1343,7 +1346,7 @@ async fn instruments_all_lazy_syncs_from_binance_exchange_info_and_preserves_str
 
         let ttl: i64 = redis::default_connection()?
             .command("TTL")
-            .arg(BINANCE_SYNCED_MARKER_KEY)
+            .arg(redis_ns::key(BINANCE_SYNCED_MARKER_KEY))
             .await?;
         assert!(ttl > 0 && ttl <= 86_400, "unexpected synced marker ttl: {ttl}");
 
@@ -1388,7 +1391,7 @@ async fn instruments_all_lazy_syncs_from_binance_exchange_info_and_preserves_str
             let conn = redis::default_connection()?;
             let _: () = conn
                 .command("SET")
-                .arg(BINANCE_SYNCED_MARKER_KEY)
+                .arg(redis_ns::key(BINANCE_SYNCED_MARKER_KEY))
                 .arg("1")
                 .arg("EX")
                 .arg(3600_u64)

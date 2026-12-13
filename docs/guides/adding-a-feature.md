@@ -32,8 +32,9 @@ End-to-end checklist for adding a new domain feature in `crypto-rust` while keep
    - Web/Inertia handler in `src/http/handlers/<resource>.rs`, registered in `src/routes/web.rs`.
    - REST API handler in `src/http/handlers/api/<resource>.rs`, registered in `src/routes/api.rs` under Session + CSRF + `Authenticate`, returning `src/http/envelope.rs` (`Envelope::ok` / `Envelope::err`).
    - Add `Throttle` middleware on sensitive write endpoints.
-3. **Real-time updates (if needed)**:
+3. **Real-time updates & Redis keys (if needed)**:
    - Publish to user-scoped Redis channels (`trade:user:{uid}`, `risk:user:{uid}`, `alert:user:{uid}`) via `src/services/ws_publisher.rs`.
+   - Always wrap new Redis keys and Pub/Sub channel names with `crate::services::redis_ns::key(...)` / `redis_ns::channel(...)` so parallel `#[laravel::test]` runs stay isolated automatically.
 
 ---
 

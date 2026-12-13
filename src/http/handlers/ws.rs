@@ -18,11 +18,36 @@ use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 
 use crate::models::User;
 use crate::services::kline_aggregator::ChartTimeframe;
+use crate::services::redis_ns;
 
 const MAX_SUBSCRIPTIONS: usize = 64;
 const BROADCAST_CAPACITY: usize = 256;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
-const REDIS_PATTERNS: [&str; 5] = ["candle:*", "ticker:*", "alert:user:*", "trade:user:*", "risk:user:*"];
+const BASE_REDIS_PATTERNS: [&str; 5] = ["candle:*", "ticker:*", "alert:user:*", "trade:user:*", "risk:user:*"];
+const TEST_REDIS_PATTERNS: [&str; 5] = [
+    "t:*:candle:*",
+    "t:*:ticker:*",
+    "t:*:alert:user:*",
+    "t:*:trade:user:*",
+    "t:*:risk:user:*",
+];
+
+fn redis_patterns() -> Vec<String> {
+    let mut patterns: Vec<String> = BASE_REDIS_PATTERNS
+        .iter()
+        .chain(TEST_REDIS_PATTERNS.iter())
+        .map(|p| (*p).to_owned())
+        .collect();
+
+    let prefix = redis_ns::current_prefix();
+    if !prefix.is_empty() && !prefix.starts_with("t:") {
+        for base in BASE_REDIS_PATTERNS {
+            patterns.push(format!("{prefix}{base}"));
+        }
+    }
+
+    patterns
+}
 
 static HUB: OnceLock<Arc<CandlePubSubHub>> = OnceLock::new();
 
@@ -49,34 +74,40 @@ impl CandlePubSubHub {
             return Ok(());
         }
 
-        let subscription = redis::default_connection()?.psubscribe(&REDIS_PATTERNS).await?;
+        let patterns = redis_patterns();
+        let subscription = redis::default_connection()?.psubscribe(&patterns).await?;
         let hub = Self::global();
 
         *listener = Some(task::spawn(async move {
-            hub.forward_redis(subscription).await;
+            hub.forward_redis(subscription, patterns).await;
         }));
 
         Ok(())
     }
 
     pub async fn subscribe(&self, channel: &str) -> broadcast::Receiver<String> {
+        let namespaced = redis_ns::channel(channel);
         let mut senders = self.senders.write().await;
 
         senders
-            .entry(channel.to_owned())
+            .entry(namespaced)
             .or_insert_with(|| broadcast::channel(BROADCAST_CAPACITY).0)
             .subscribe()
     }
 
     pub async fn unsubscribe(&self, channel: &str) {
+        let namespaced = redis_ns::channel(channel);
         let mut senders = self.senders.write().await;
 
-        if senders.get(channel).is_some_and(|sender| sender.receiver_count() == 0) {
-            senders.remove(channel);
+        if senders
+            .get(&namespaced)
+            .is_some_and(|sender| sender.receiver_count() == 0)
+        {
+            senders.remove(&namespaced);
         }
     }
 
-    async fn forward_redis(self: &Arc<Self>, mut subscription: Subscription) {
+    async fn forward_redis(self: &Arc<Self>, mut subscription: Subscription, patterns: Vec<String>) {
         loop {
             while let Some(message) = subscription.next().await {
                 let channel = message.channel().to_owned();
@@ -98,7 +129,7 @@ impl CandlePubSubHub {
                     }
                 };
 
-                match connection.psubscribe(&REDIS_PATTERNS).await {
+                match connection.psubscribe(&patterns).await {
                     Ok(next) => {
                         subscription = next;
                         break;
@@ -181,9 +212,13 @@ pub async fn connect(
     let hub = CandlePubSubHub::global();
     hub.ensure_redis_listener().await?;
 
-    Ok(Response::from_http(
-        ws.on_upgrade(move |socket| handle_socket(socket, hub, user.id)),
-    ))
+    let context = laravel::context::Context::current();
+    Ok(Response::from_http(ws.on_upgrade(move |socket| async move {
+        match context {
+            Some(ctx) => ctx.scope(handle_socket(socket, hub, user.id)).await,
+            None => handle_socket(socket, hub, user.id).await,
+        }
+    })))
 }
 
 async fn spawn_channel_forwarder(

@@ -22,6 +22,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::config::services::Binance as BinanceServiceConfig;
 use crate::services::kline_aggregator::{CandleBar, ChartTimeframe, MultiTfAggregator};
 use crate::services::price_alert_evaluator::PriceAlertEvaluator;
+use crate::services::redis_ns;
 
 const BINANCE_FAPI_KLINES_URL: &str = "https://fapi.binance.com/fapi/v1/klines";
 const BINANCE_FSTREAM_BASE_URL: &str = "wss://fstream.binance.com/market/stream?streams=";
@@ -240,7 +241,7 @@ pub async fn load_active_binance_instruments(instrument_ids: Option<&[i32]>) -> 
 
 pub async fn notify_stream_subscribe(instrument_id: i32) -> laravel::Result<()> {
     let _: usize = redis::default_connection()?
-        .publish(STREAM_SUBSCRIBE_CHANNEL, instrument_id.to_string())
+        .publish(&redis_ns::channel(STREAM_SUBSCRIBE_CHANNEL), instrument_id.to_string())
         .await?;
     Ok(())
 }
@@ -392,7 +393,7 @@ pub async fn warmup_aggregators(instruments: &[ActiveInstrument]) -> laravel::Re
         for tf in ChartTimeframe::ALL {
             if let Some(bar) = agg.current_bar(tf) {
                 let payload = RedisCandlePayload::from_bar(ticker, tf, *bar);
-                let key = format!("live:{ticker}:{}", tf.as_str());
+                let key = redis_ns::key(&format!("live:{ticker}:{}", tf.as_str()));
                 let json = serde_json::to_string(&payload).map_err(err_msg)?;
                 entries.push((key, json));
             }
@@ -537,7 +538,7 @@ async fn run_startup_micro_backfill() -> laravel::Result<()> {
 }
 
 async fn overlay_live_redis_bar(inst: &ActiveInstrument, aggregators: &mut HashMap<i32, MultiTfAggregator>) {
-    let key = format!("live:{}:1m", inst.ticker);
+    let key = redis_ns::key(&format!("live:{}:1m", inst.ticker));
     let Ok(Some(payload)) = redis::get(&key).await else {
         return;
     };
@@ -564,11 +565,11 @@ async fn overlay_live_redis_bar(inst: &ActiveInstrument, aggregators: &mut HashM
 
 pub async fn write_mark_price_heartbeat() -> laravel::Result<()> {
     let now_secs = laravel::now().timestamp().as_second().to_string();
-    redis::set_ex(MARK_PRICE_HEARTBEAT_KEY, now_secs, 2.minutes()).await
+    redis::set_ex(redis_ns::key(MARK_PRICE_HEARTBEAT_KEY), now_secs, 2.minutes()).await
 }
 
 pub async fn clear_mark_price_heartbeat() -> laravel::Result<()> {
-    let _ = redis::del(MARK_PRICE_HEARTBEAT_KEY).await;
+    let _ = redis::del(redis_ns::key(MARK_PRICE_HEARTBEAT_KEY)).await;
     Ok(())
 }
 
@@ -874,9 +875,11 @@ async fn handle_ticker_ws_text_frame_inner(
     let () = redis::default_connection()?
         .pipeline(|pipe| {
             for (symbol, json) in &published {
-                let key = format!("ticker:{symbol}");
+                let raw = format!("ticker:{symbol}");
+                let key = redis_ns::key(&raw);
+                let channel = redis_ns::channel(&raw);
                 pipe.set_ex(&key, json, REDIS_LIVE_TTL_SECS).ignore();
-                pipe.publish(&key, json).ignore();
+                pipe.publish(&channel, json).ignore();
             }
         })
         .await?;
@@ -1003,7 +1006,7 @@ fn spawn_stream_subscribe_listener(tx: mpsc::UnboundedSender<i32>, shutdown: Shu
 
         while !shutdown.is_requested() {
             let subscription = match redis::default_connection() {
-                Ok(connection) => match connection.subscribe(STREAM_SUBSCRIBE_CHANNEL).await {
+                Ok(connection) => match connection.subscribe(redis_ns::channel(STREAM_SUBSCRIBE_CHANNEL)).await {
                     Ok(subscription) => {
                         backoff_secs = 1;
                         Some(subscription)
@@ -1361,8 +1364,8 @@ pub async fn handle_ws_text_frame(
         let mut items = Vec::with_capacity(updates.len());
         for (tf, bar) in updates {
             let tf_str = tf.as_str();
-            let key = format!("live:{symbol}:{tf_str}");
-            let channel = format!("candle:{symbol}:{tf_str}");
+            let key = redis_ns::key(&format!("live:{symbol}:{tf_str}"));
+            let channel = redis_ns::channel(&format!("candle:{symbol}:{tf_str}"));
             let payload = RedisCandlePayload::from_bar(&symbol, tf, bar);
             let json = serde_json::to_string(&payload).map_err(err_msg)?;
             items.push((key, channel, json));
@@ -1397,7 +1400,7 @@ async fn seed_aggregators_to_redis(
         for tf in ChartTimeframe::ALL {
             if let Some(bar) = agg.current_bar(tf) {
                 let payload = RedisCandlePayload::from_bar(&inst.ticker, tf, *bar);
-                let key = format!("live:{}:{}", inst.ticker, tf.as_str());
+                let key = redis_ns::key(&format!("live:{}:{}", inst.ticker, tf.as_str()));
                 let json = serde_json::to_string(&payload).map_err(err_msg)?;
                 entries.push((key, json));
             }
@@ -1545,7 +1548,7 @@ pub(crate) fn resolve_binance_fapi_klines_url() -> String {
 fn binance_weight_cooldown_key(klines_url: &str) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     klines_url.hash(&mut hasher);
-    format!("binance:fapi:weight_cooldown:{:016x}", hasher.finish())
+    redis_ns::key(&format!("binance:fapi:weight_cooldown:{:016x}", hasher.finish()))
 }
 
 pub(crate) async fn is_binance_weight_cooldown_active(klines_url: &str) -> bool {

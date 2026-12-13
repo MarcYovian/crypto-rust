@@ -130,6 +130,8 @@ sequenceDiagram
 
 ## 6. Redis Keyspace & Heartbeats
 
+All Redis keys and Pub/Sub channels pass through `crate::services::redis_ns` (`key()` / `channel()`), registered per `Application` in `src/app.rs`. In dev/staging/prod the prefix is empty (`""`, or `REDIS_KEY_PREFIX` if set); in `APP_ENV=testing` every `#[laravel::test]` automatically receives a unique `t:<8-hex>:` prefix so parallel tests never collide on shared Redis.
+
 | Key Pattern | Owner | Purpose |
 | :--- | :--- | :--- |
 | `live:{SYMBOL}:{tf}`, `ticker:{SYMBOL}` | `market_worker` | Live in-progress candle & mark/ticker price cache (1500ms staleness gate for deviation check). |

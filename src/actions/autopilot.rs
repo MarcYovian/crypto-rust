@@ -22,6 +22,7 @@ use crate::exchange::types::{
 };
 use crate::models::{ExchangeAccount, Instrument, Order, Trade};
 use crate::services::binance_market_stream::TickerSnapshot;
+use crate::services::redis_ns;
 use crate::services::redis_risk;
 use crate::services::signal_parser::SignalSide;
 
@@ -74,7 +75,7 @@ async fn cached_connector(
 }
 
 async fn redis_mark_price(symbol: &str) -> Option<(Decimal, i64)> {
-    let key = format!("ticker:{symbol}");
+    let key = redis_ns::key(&format!("ticker:{symbol}"));
     let raw = laravel::redis::get(&key).await.ok().flatten()?;
     let snapshot: TickerSnapshot = serde_json::from_str(&raw).ok()?;
     let price = snapshot.mark_price.or(Some(snapshot.last_price))?;
@@ -526,7 +527,7 @@ const LEGACY_AUTOPILOT_HEARTBEAT_KEY: &str = "worker:heartbeat";
 
 /// Records that the autopilot loop is alive, for health checks.
 pub async fn write_heartbeat(name: &str) -> laravel::Result<()> {
-    let key = format!("worker:heartbeat:{name}");
+    let key = redis_ns::key(&format!("worker:heartbeat:{name}"));
     let payload = json!({
         "worker": name,
         "timestamp": laravel::now().timestamp().as_second(),
@@ -535,11 +536,11 @@ pub async fn write_heartbeat(name: &str) -> laravel::Result<()> {
 
     if name == "autopilot" {
         const HEARTBEAT_TTL_SECS: u64 = 120;
+        let legacy_key = redis_ns::key(LEGACY_AUTOPILOT_HEARTBEAT_KEY);
         let () = laravel::redis::default_connection()?
             .pipeline(|pipe| {
                 pipe.set_ex(&key, &payload, HEARTBEAT_TTL_SECS).ignore();
-                pipe.set_ex(LEGACY_AUTOPILOT_HEARTBEAT_KEY, &payload, HEARTBEAT_TTL_SECS)
-                    .ignore();
+                pipe.set_ex(&legacy_key, &payload, HEARTBEAT_TTL_SECS).ignore();
             })
             .await?;
         return Ok(());
@@ -550,9 +551,10 @@ pub async fn write_heartbeat(name: &str) -> laravel::Result<()> {
 
 /// Clears the stored autopilot heartbeat when the daemon stops.
 pub async fn clear_heartbeat(name: &str) -> laravel::Result<()> {
-    let key = format!("worker:heartbeat:{name}");
+    let key = redis_ns::key(&format!("worker:heartbeat:{name}"));
     if name == "autopilot" {
-        let _ = laravel::redis::del(&[key.as_str(), LEGACY_AUTOPILOT_HEARTBEAT_KEY]).await;
+        let legacy_key = redis_ns::key(LEGACY_AUTOPILOT_HEARTBEAT_KEY);
+        let _ = laravel::redis::del(&[key.as_str(), legacy_key.as_str()]).await;
     } else {
         let _ = laravel::redis::del(key).await;
     }

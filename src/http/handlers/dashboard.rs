@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::actions::{credentials, risk, telegram, trades};
 use crate::models::{User, UserTradingProfile};
+use crate::services::redis_ns;
 
 const HEARTBEAT_ONLINE_WINDOW_SECS: i64 = 60;
 
@@ -77,13 +78,12 @@ async fn read_worker_health() -> WorkerHealthDto {
 }
 
 async fn fetch_heartbeat_keys() -> laravel::Result<Vec<Option<String>>> {
-    let values = redis::default_connection()?
-        .mget(&[
-            "worker:heartbeat",
-            "worker:heartbeat:autopilot",
-            "stream:mark_price:last",
-        ])
-        .await?;
+    let keys = [
+        redis_ns::key("worker:heartbeat"),
+        redis_ns::key("worker:heartbeat:autopilot"),
+        redis_ns::key("stream:mark_price:last"),
+    ];
+    let values = redis::default_connection()?.mget(&keys).await?;
     Ok(values)
 }
 

@@ -4,6 +4,7 @@ use app::models::{User, UserTradingProfile};
 use app::services::binance_market_stream::{
     MARK_PRICE_HEARTBEAT_KEY, clear_mark_price_heartbeat, write_mark_price_heartbeat,
 };
+use app::services::redis_ns;
 use laravel::axum::http::Method;
 use laravel::redis;
 use laravel::testing::TestResponse;
@@ -110,18 +111,23 @@ async fn dashboard_downgrades_stale_heartbeats_beyond_sixty_seconds(app: Applica
     let stale_secs = now_secs - 61;
 
     redis::set_ex(
-        "worker:heartbeat",
+        redis_ns::key("worker:heartbeat"),
         json!({ "worker": "autopilot", "timestamp": stale_secs }).to_string(),
         2.minutes(),
     )
     .await?;
     redis::set_ex(
-        "worker:heartbeat:autopilot",
+        redis_ns::key("worker:heartbeat:autopilot"),
         json!({ "worker": "autopilot", "timestamp": stale_secs }).to_string(),
         2.minutes(),
     )
     .await?;
-    redis::set_ex(MARK_PRICE_HEARTBEAT_KEY, stale_secs.to_string(), 2.minutes()).await?;
+    redis::set_ex(
+        redis_ns::key(MARK_PRICE_HEARTBEAT_KEY),
+        stale_secs.to_string(),
+        2.minutes(),
+    )
+    .await?;
 
     let stale_page = app
         .get("/dashboard")

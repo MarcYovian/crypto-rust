@@ -13,6 +13,7 @@ use serde::Serialize;
 use crate::actions::instruments::InstrumentDto;
 use crate::models::{Instrument, User, Watchlist, WatchlistItem};
 use crate::services::binance_market_stream::TickerSnapshot;
+use crate::services::redis_ns;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchlistActionError {
@@ -507,7 +508,7 @@ async fn fetch_ticker_snapshots(tickers: &[String]) -> laravel::Result<HashMap<S
         return Ok(map);
     }
 
-    let keys: Vec<String> = tickers.iter().map(|t| format!("ticker:{t}")).collect();
+    let keys: Vec<String> = tickers.iter().map(|t| redis_ns::key(&format!("ticker:{t}"))).collect();
     let values: Vec<Option<String>> = redis::default_connection()?
         .pipeline(|pipe| {
             for key in &keys {

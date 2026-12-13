@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::actions::instruments::InstrumentDto;
 use crate::services::binance_market_stream::TickerSnapshot;
+use crate::services::redis_ns;
 
 const STATS_CACHE_TTL_SECS: i64 = 300;
 
@@ -53,8 +54,8 @@ struct Stats52wRow {
 
 pub async fn load_stats(instrument: &InstrumentDto) -> laravel::Result<InstrumentStatsDto> {
     let symbol = instrument.ticker.to_ascii_uppercase();
-    let ticker_key = format!("ticker:{symbol}");
-    let stats_key = format!("stats52w:{symbol}");
+    let ticker_key = redis_ns::key(&format!("ticker:{symbol}"));
+    let stats_key = redis_ns::key(&format!("stats52w:{symbol}"));
 
     let cached: Vec<Option<String>> = redis::default_connection()?
         .pipeline(|pipe| {
