@@ -11,6 +11,7 @@ import {
     LineStyle,
     PriceScaleMode,
     createChart,
+    createSeriesMarkers,
 } from 'lightweight-charts';
 import type {
     AreaData,
@@ -21,6 +22,7 @@ import type {
     IChartApi,
     IPriceLine,
     ISeriesApi,
+    ISeriesMarkersPluginApi,
     LineData,
     LineWidth,
     TickMarkType,
@@ -29,6 +31,8 @@ import type {
 } from 'lightweight-charts';
 import { ClockIcon, EyeIcon, EyeOffIcon, SlidersIcon, TrashIcon } from '@/components/Icons';
 import DrawingToolbar from '@/components/chart/DrawingToolbar';
+import { PositionZonePrimitive } from '@/lib/chart/PositionZonePrimitive';
+import { buildEntryLineTitle, buildPositionMarkers, buildPositionOverlays } from '@/lib/chart/positionLines';
 import {
     computeRangeBounds,
     formatCompactVolume,
@@ -56,6 +60,7 @@ import type {
     InstrumentDto,
     PriceAlertDto,
     ScaleMode,
+    TradeSummaryDto,
 } from '@/types';
 
 export interface TradingChartHandle {
@@ -89,6 +94,9 @@ export interface TradingChartProps {
     isLockedAll: boolean;
     isHiddenAll: boolean;
     alerts?: PriceAlertDto[];
+    activeTrades?: TradeSummaryDto[];
+    showPositions?: boolean;
+    replayActive?: boolean;
     replayPickMode?: boolean;
     onPickReplayTime?: (time: number) => void;
     onSelectTool: (tool: DrawingToolType) => void;
@@ -392,6 +400,9 @@ const TradingChart = forwardRef<TradingChartHandle, TradingChartProps>(function 
         isLockedAll,
         isHiddenAll,
         alerts = [],
+        activeTrades = [],
+        showPositions = true,
+        replayActive = false,
         replayPickMode = false,
         onPickReplayTime,
         onSelectTool,
@@ -410,10 +421,26 @@ const TradingChart = forwardRef<TradingChartHandle, TradingChartProps>(function 
     const chartRef = useRef<IChartApi | null>(null);
     const mainSeriesRef = useRef<MainSeriesApi | null>(null);
     const drawingPrimitiveRef = useRef<DrawingPrimitive | null>(null);
+    const positionZonePrimitiveRef = useRef<PositionZonePrimitive | null>(null);
+    const markersPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
     const activeChartTypeRef = useRef<ChartStyleType>(chartType);
     const volumeSeriesRef = useRef<ISeriesApi<'Histogram', Time> | null>(null);
     const indicatorSeriesMapRef = useRef<Map<string, ManagedIndicatorSeriesEntry>>(new Map());
     const alertPriceLinesRef = useRef<IPriceLine[]>([]);
+    const positionPriceLinesRef = useRef<IPriceLine[]>([]);
+    const entryPositionMetaRef = useRef<
+        Array<{
+            line: IPriceLine;
+            isOpen: boolean;
+            sideLabel: string;
+            leverage: number;
+            entryPrice: number;
+            remainingQty: number;
+            prefix: string;
+        }>
+    >([]);
+    const liveTickRef = useRef<CandleData | null>(liveTick);
+    liveTickRef.current = liveTick;
 
     const candlesByTimeRef = useRef<Map<number, CandleData>>(new Map());
     const orderedCandlesRef = useRef<CandleData[]>([]);
@@ -589,16 +616,23 @@ const TradingChart = forwardRef<TradingChartHandle, TradingChartProps>(function 
         });
 
         const mainSeries = createMainSeries(chart, chartType, instrumentRef.current, 0);
+        const positionZonePrimitive = new PositionZonePrimitive();
+        mainSeries.attachPrimitive(positionZonePrimitive);
+
         const drawingPrimitive = new DrawingPrimitive();
         drawingPrimitive.setPriceScale(instrumentRef.current.price_scale);
         drawingPrimitive.setDrawings(drawingsRef.current);
         drawingPrimitive.setSelectedId(selectedDrawingIdRef.current);
         mainSeries.attachPrimitive(drawingPrimitive);
 
+        const markersPlugin = createSeriesMarkers(mainSeries, []);
+
         chartRef.current = chart;
         volumeSeriesRef.current = volumeSeries;
         mainSeriesRef.current = mainSeries;
+        positionZonePrimitiveRef.current = positionZonePrimitive;
         drawingPrimitiveRef.current = drawingPrimitive;
+        markersPluginRef.current = markersPlugin;
         activeChartTypeRef.current = chartType;
 
         const handleCrosshairMove = (param: { time?: Time }) => {
@@ -637,6 +671,36 @@ const TradingChart = forwardRef<TradingChartHandle, TradingChartProps>(function 
             observer.disconnect();
             chart.unsubscribeCrosshairMove(handleCrosshairMove);
             chart.timeScale().unsubscribeVisibleLogicalRangeChange(handleVisibleLogicalRangeChange);
+            for (const line of positionPriceLinesRef.current) {
+                try {
+                    mainSeriesRef.current?.removePriceLine(line);
+                } catch {
+                    // Ignore if already removed
+                }
+            }
+            positionPriceLinesRef.current = [];
+            entryPositionMetaRef.current = [];
+            try {
+                markersPluginRef.current?.detach();
+            } catch {
+                // Ignore if already detached
+            }
+            markersPluginRef.current = null;
+            if (positionZonePrimitiveRef.current && mainSeriesRef.current) {
+                try {
+                    mainSeriesRef.current.detachPrimitive(positionZonePrimitiveRef.current);
+                } catch {
+                    // Ignore if already detached
+                }
+            }
+            positionZonePrimitiveRef.current = null;
+            if (drawingPrimitiveRef.current && mainSeriesRef.current) {
+                try {
+                    mainSeriesRef.current.detachPrimitive(drawingPrimitiveRef.current);
+                } catch {
+                    // Ignore if already detached
+                }
+            }
             indicatorSeriesMapRef.current.clear();
             chart.remove();
             chartRef.current = null;
@@ -719,15 +783,37 @@ const TradingChart = forwardRef<TradingChartHandle, TradingChartProps>(function 
                 }
             }
             alertPriceLinesRef.current = [];
+            for (const line of positionPriceLinesRef.current) {
+                try {
+                    mainSeriesRef.current.removePriceLine(line);
+                } catch {
+                    // Ignore if already removed
+                }
+            }
+            positionPriceLinesRef.current = [];
+            entryPositionMetaRef.current = [];
+            try {
+                markersPluginRef.current?.detach();
+            } catch {
+                // Ignore if already detached
+            }
+            markersPluginRef.current = null;
+            if (positionZonePrimitiveRef.current) {
+                mainSeriesRef.current.detachPrimitive(positionZonePrimitiveRef.current);
+            }
             if (drawingPrimitiveRef.current) {
                 mainSeriesRef.current.detachPrimitive(drawingPrimitiveRef.current);
             }
             chart.removeSeries(mainSeriesRef.current);
             const baselinePrice = computeBaselinePrice(sourceBars);
             mainSeriesRef.current = createMainSeries(chart, chartType, instrumentRef.current, baselinePrice);
+            if (positionZonePrimitiveRef.current) {
+                mainSeriesRef.current.attachPrimitive(positionZonePrimitiveRef.current);
+            }
             if (drawingPrimitiveRef.current) {
                 mainSeriesRef.current.attachPrimitive(drawingPrimitiveRef.current);
             }
+            markersPluginRef.current = createSeriesMarkers(mainSeriesRef.current, []);
             activeChartTypeRef.current = chartType;
         }
 
@@ -1006,6 +1092,112 @@ const TradingChart = forwardRef<TradingChartHandle, TradingChartProps>(function 
             alertPriceLinesRef.current.push(line);
         }
     }, [alerts, instrument.id, chartType]);
+
+    // Sync active trade position price lines (Entry, SL, remaining TPs)
+    useEffect(() => {
+        const series = mainSeriesRef.current;
+        if (!series) return;
+
+        for (const line of positionPriceLinesRef.current) {
+            try {
+                series.removePriceLine(line);
+            } catch {
+                // Ignore if series was recreated
+            }
+        }
+        positionPriceLinesRef.current = [];
+        entryPositionMetaRef.current = [];
+
+        if (replayActive || !showPositions) {
+            return;
+        }
+
+        const bars = orderedCandlesRef.current;
+        const currentPrice = liveTickRef.current?.close ?? bars[bars.length - 1]?.close ?? null;
+        const overlays = buildPositionOverlays({
+            trades: activeTrades,
+            instrumentId: instrument.id,
+            currentPrice,
+            candles: bars,
+            timeframe,
+        });
+
+        for (const pos of overlays) {
+            const entryLine = series.createPriceLine(pos.entryLine.options);
+            positionPriceLinesRef.current.push(entryLine);
+            entryPositionMetaRef.current.push({
+                line: entryLine,
+                isOpen: pos.isOpen,
+                sideLabel: pos.sideLabel,
+                leverage: pos.leverage,
+                entryPrice: pos.entryPrice,
+                remainingQty: pos.remainingQty,
+                prefix: pos.prefix,
+            });
+
+            for (const spec of pos.otherLines) {
+                const line = series.createPriceLine(spec.options);
+                positionPriceLinesRef.current.push(line);
+            }
+        }
+    }, [activeTrades, showPositions, replayActive, instrument.id, chartType, timeframe]);
+
+    // Update existing Entry price line titles with live unrealized PnL without recreating lines
+    useEffect(() => {
+        if (replayActive || !showPositions || entryPositionMetaRef.current.length === 0) return;
+
+        const bars = orderedCandlesRef.current;
+        const currentPrice = liveTick?.close ?? bars[bars.length - 1]?.close ?? null;
+        if (currentPrice === null) return;
+
+        for (const meta of entryPositionMetaRef.current) {
+            if (!meta.isOpen) continue;
+            meta.line.applyOptions({
+                title: buildEntryLineTitle({
+                    isOpen: meta.isOpen,
+                    sideLabel: meta.sideLabel,
+                    leverage: meta.leverage,
+                    entryPrice: meta.entryPrice,
+                    remainingQty: meta.remainingQty,
+                    currentPrice,
+                    prefix: meta.prefix,
+                }),
+            });
+        }
+    }, [liveTick, datasetVersion, showPositions, replayActive]);
+
+    // Sync Phase 2 shaded R/R zones and entry candle markers
+    useEffect(() => {
+        const primitive = positionZonePrimitiveRef.current;
+        const markersPlugin = markersPluginRef.current;
+
+        if (replayActive || !showPositions) {
+            primitive?.setHidden(true);
+            primitive?.setZones([]);
+            markersPlugin?.setMarkers([]);
+            return;
+        }
+
+        const bars = orderedCandlesRef.current;
+        const overlays = buildPositionOverlays({
+            trades: activeTrades,
+            instrumentId: instrument.id,
+            currentPrice: liveTickRef.current?.close ?? bars[bars.length - 1]?.close ?? null,
+            candles: bars,
+            timeframe,
+        });
+
+        primitive?.setHidden(false);
+        primitive?.setZones(overlays.map((o) => o.zone));
+
+        const markers = buildPositionMarkers({
+            trades: activeTrades,
+            instrumentId: instrument.id,
+            candles: bars,
+            timeframe,
+        });
+        markersPlugin?.setMarkers(markers);
+    }, [activeTrades, showPositions, replayActive, instrument.id, chartType, timeframe, datasetVersion]);
 
     // Sync drawing primitive state
     useEffect(() => {

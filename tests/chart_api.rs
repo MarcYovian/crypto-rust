@@ -6,7 +6,7 @@ use app::actions::instruments::{
     BINANCE_MISS_SYNC_COOLDOWN_KEY, BINANCE_SYNC_LOCK_KEY, BINANCE_SYNCED_MARKER_KEY, find_active_by_id,
 };
 use app::http::handlers::ws::CandlePubSubHub;
-use app::models::{ChartLayout, Instrument, LayoutIndicator, User};
+use app::models::{ChartLayout, ExchangeAccount, Instrument, LayoutIndicator, Signal, Trade, TradeTarget, User};
 use app::services::binance_market_stream::{RedisCandlePayload, STREAM_SUBSCRIBE_CHANNEL};
 use app::services::kline_aggregator::{CandleBar, ChartTimeframe};
 use app::services::redis_ns;
@@ -1653,5 +1653,227 @@ async fn candles_endpoint_handles_extreme_to_timestamp_without_overflow_and_caps
     .await?;
 
     server.verify().await;
+    Ok(())
+}
+
+async fn create_test_trade_with_targets(
+    user: &User,
+    account: &ExchangeAccount,
+    instrument: &Instrument,
+    status: &str,
+    targets: &[(i16, &str, &str)],
+) -> laravel::Result<Trade> {
+    let signal = Signal::factory()
+        .for_(Signal::user, user)
+        .for_(Signal::instrument, instrument)
+        .create()
+        .await?;
+
+    let status_owned = status.to_owned();
+    let trade = Trade::factory()
+        .for_(Trade::user, user)
+        .for_(Trade::signal, &signal)
+        .for_(Trade::exchange_account, account)
+        .for_(Trade::instrument, instrument)
+        .state(move |t, _| t.status(status_owned.clone()))
+        .create()
+        .await?;
+
+    for &(idx, price, alloc) in targets {
+        TradeTarget::create()
+            .id(Uuid::new_v4())
+            .trade_id(trade.id)
+            .target_index(idx)
+            .target_price(db_dec(price))
+            .allocation_pct(db_dec(alloc))
+            .sl_action_on_hit("NONE")
+            .await?;
+    }
+
+    Ok(trade)
+}
+
+#[tokio::test]
+async fn trades_api_filters_by_instrument_batch_loads_sorted_targets_and_enforces_tenant_isolation()
+-> laravel::Result<()> {
+    let app = app::testing::create();
+
+    app.scope(async || {
+        let user_a = User::factory().create().await?;
+        let user_b = User::factory().create().await?;
+        let user_c = User::factory().create().await?;
+
+        let account_a = ExchangeAccount::factory()
+            .for_(ExchangeAccount::user, &user_a)
+            .default_account()
+            .create()
+            .await?;
+        let account_b = ExchangeAccount::factory()
+            .for_(ExchangeAccount::user, &user_b)
+            .default_account()
+            .create()
+            .await?;
+
+        let instrument_x = Instrument::factory().binance().streaming().create().await?;
+        let instrument_y = Instrument::factory().binance().streaming().create().await?;
+
+        // Insert targets out of order (3, 1, 2) to verify target_index ASC ordering.
+        let trade_open_x = create_test_trade_with_targets(
+            &user_a,
+            &account_a,
+            &instrument_x,
+            "OPEN",
+            &[
+                (3, "101000.00", "20.00"),
+                (1, "97000.00", "50.00"),
+                (2, "99000.00", "30.00"),
+            ],
+        )
+        .await?;
+
+        let trade_waiting_x = create_test_trade_with_targets(
+            &user_a,
+            &account_a,
+            &instrument_x,
+            "WAITING_ENTRY",
+            &[(1, "98000.00", "100.00")],
+        )
+        .await?;
+
+        let _trade_closed_x = create_test_trade_with_targets(
+            &user_a,
+            &account_a,
+            &instrument_x,
+            "CLOSED",
+            &[(1, "97000.00", "100.00")],
+        )
+        .await?;
+
+        let _trade_open_y =
+            create_test_trade_with_targets(&user_a, &account_a, &instrument_y, "OPEN", &[(1, "3200.00", "100.00")])
+                .await?;
+
+        let other_trade_open_x =
+            create_test_trade_with_targets(&user_b, &account_b, &instrument_x, "OPEN", &[(1, "96500.00", "100.00")])
+                .await?;
+
+        // (a) Active trades for user_a on instrument_x with include_targets=true.
+        let res = app
+            .get(format!(
+                "/api/v1/trades?status=ACTIVE&instrument_id={}&include_targets=true",
+                instrument_x.id
+            ))
+            .acting_as(&user_a)
+            .await;
+        res.assert_status(200).assert_json_path("success", true);
+
+        let body = res.json();
+        let items = body["data"].as_array().expect("data array");
+        assert_eq!(items.len(), 2);
+
+        let open_id = trade_open_x.id.to_string();
+        let waiting_id = trade_waiting_x.id.to_string();
+        let other_id = other_trade_open_x.id.to_string();
+
+        let returned_ids: Vec<&str> = items
+            .iter()
+            .map(|item| item["id"].as_str().expect("trade id"))
+            .collect();
+        assert!(returned_ids.contains(&open_id.as_str()));
+        assert!(returned_ids.contains(&waiting_id.as_str()));
+        assert!(!returned_ids.contains(&other_id.as_str()));
+
+        let open_dto = items
+            .iter()
+            .find(|item| item["id"] == json!(open_id))
+            .expect("open trade present");
+        let open_targets = open_dto["targets"].as_array().expect("targets array present");
+        let indices: Vec<i64> = open_targets
+            .iter()
+            .map(|t| t["target_index"].as_i64().expect("target_index"))
+            .collect();
+        assert_eq!(indices, vec![1, 2, 3]);
+        assert_eq!(
+            dec(open_targets[0]["target_price"].as_str().expect("tp1 price")),
+            dec("97000.00")
+        );
+        assert_eq!(
+            dec(open_targets[1]["target_price"].as_str().expect("tp2 price")),
+            dec("99000.00")
+        );
+        assert_eq!(
+            dec(open_targets[2]["target_price"].as_str().expect("tp3 price")),
+            dec("101000.00")
+        );
+
+        let waiting_dto = items
+            .iter()
+            .find(|item| item["id"] == json!(waiting_id))
+            .expect("waiting trade present");
+        let waiting_targets = waiting_dto["targets"].as_array().expect("waiting targets");
+        assert_eq!(waiting_targets.len(), 1);
+        assert_eq!(waiting_targets[0]["target_index"], json!(1));
+
+        // (b) Cross-tenant isolation: user_b only sees their own active trade on instrument_x.
+        let res_b = app
+            .get(format!(
+                "/api/v1/trades?status=ACTIVE&instrument_id={}&include_targets=true",
+                instrument_x.id
+            ))
+            .acting_as(&user_b)
+            .await;
+        res_b.assert_status(200).assert_json_path("success", true);
+        let items_b = res_b.json()["data"].as_array().expect("user_b data array").clone();
+        assert_eq!(items_b.len(), 1);
+        assert_eq!(items_b[0]["id"], json!(other_id));
+
+        // Empty result set with include_targets=true must succeed cleanly without querying empty IN().
+        let res_c = app
+            .get(format!(
+                "/api/v1/trades?status=ACTIVE&instrument_id={}&include_targets=true",
+                instrument_x.id
+            ))
+            .acting_as(&user_c)
+            .await;
+        res_c.assert_status(200).assert_json_path("success", true);
+        assert_eq!(res_c.json()["data"].as_array().expect("user_c data").len(), 0);
+
+        // (c) Omitting include_targets (and explicit include_targets=false) omits targets key from JSON.
+        let res_omit = app
+            .get(format!(
+                "/api/v1/trades?status=ACTIVE&instrument_id={}",
+                instrument_x.id
+            ))
+            .acting_as(&user_a)
+            .await;
+        res_omit.assert_status(200).assert_json_path("success", true);
+        for item in res_omit.json()["data"].as_array().expect("omit data array") {
+            let obj = item.as_object().expect("trade object");
+            assert!(
+                !obj.contains_key("targets"),
+                "targets key must be omitted when include_targets is not set"
+            );
+        }
+
+        let res_false = app
+            .get(format!(
+                "/api/v1/trades?status=ACTIVE&instrument_id={}&include_targets=false",
+                instrument_x.id
+            ))
+            .acting_as(&user_a)
+            .await;
+        res_false.assert_status(200).assert_json_path("success", true);
+        for item in res_false.json()["data"].as_array().expect("false data array") {
+            let obj = item.as_object().expect("trade object");
+            assert!(
+                !obj.contains_key("targets"),
+                "targets key must be omitted when include_targets=false"
+            );
+        }
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
     Ok(())
 }

@@ -124,6 +124,7 @@ export interface ChartLayoutSettings {
     magnetMode: boolean;
     showGrid: boolean;
     showCountdown: boolean;
+    showPositions: boolean;
     timezone: string;
 }
 
@@ -158,6 +159,7 @@ export function parseChartLayoutSettings(
         magnetMode: typeof obj.magnetMode === 'boolean' ? obj.magnetMode : false,
         showGrid: typeof obj.showGrid === 'boolean' ? obj.showGrid : true,
         showCountdown: typeof obj.showCountdown === 'boolean' ? obj.showCountdown : true,
+        showPositions: typeof obj.showPositions === 'boolean' ? obj.showPositions : true,
         timezone: typeof obj.timezone === 'string' && obj.timezone.trim().length > 0 ? obj.timezone : fallbackTimezone,
     };
 }
@@ -435,6 +437,7 @@ export interface TradeSummaryDto {
     closed_at: string | null;
     created_at: string;
     updated_at: string;
+    targets?: TradeTargetDto[];
 }
 
 export interface TradeTargetDto {

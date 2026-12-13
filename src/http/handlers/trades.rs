@@ -36,8 +36,15 @@ pub async fn index(
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ALL"))
         .map(str::to_ascii_uppercase);
 
-    let (trades, pagination) =
-        trades::list_for_user(user.id, normalized_status.as_deref(), query.page, query.limit).await?;
+    let (trades, pagination) = trades::list_for_user(
+        user.id,
+        normalized_status.as_deref(),
+        None,
+        false,
+        query.page,
+        query.limit,
+    )
+    .await?;
     let exchange_accounts = credentials::list_for_user(user.id).await?;
 
     Ok(inertia::render(

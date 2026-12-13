@@ -68,4 +68,117 @@ test.describe('Chart Terminal Interactions & WCAG/Security Audit', () => {
         expect(pageErrors).toEqual([]);
         expect(consoleErrors).toEqual([]);
     });
+
+    test('fetches active trades with targets and toggles Positions overlay visibility', async ({ page }) => {
+        const { pageErrors, consoleErrors } = attachErrorListeners(page);
+        const user = createUniqueUser('chartpos');
+
+        await registerUser(page, user);
+
+        let capturedQuery = '';
+        await page.route('**/api/v1/trades*include_targets=true*', async (route) => {
+            const url = new URL(route.request().url());
+            capturedQuery = url.search;
+            const instrumentId = Number(url.searchParams.get('instrument_id') ?? '1') || 1;
+            const nowIso = new Date().toISOString();
+
+            await route.fulfill({
+                status: 200,
+                contentType: 'application/json',
+                body: JSON.stringify({
+                    success: true,
+                    data: [
+                        {
+                            id: '11111111-1111-4111-8111-111111111111',
+                            signal_id: '22222222-2222-4222-8222-222222222222',
+                            exchange_account_id: '33333333-3333-4333-8333-333333333333',
+                            instrument: {
+                                id: instrumentId,
+                                exchange_code: 'BINANCE_FUTURES',
+                                symbol: 'BTCUSDT',
+                            },
+                            status: 'OPEN',
+                            side: 'LONG',
+                            position_mode: 'ONE_WAY',
+                            margin_mode: 'CROSSED',
+                            leverage: 10,
+                            planned_entry: '95000.00',
+                            executed_entry: '95050.00',
+                            stop_loss: '93000.00',
+                            current_stop_loss: '95050.00',
+                            lot_size: '0.100',
+                            remaining_qty: '0.050',
+                            initial_margin: '950.50',
+                            risk_amount_usdt: '200.00',
+                            risk_pct_snapshot: '2.00',
+                            realized_pnl: '45.00',
+                            total_fee_usdt: '1.90',
+                            net_roi_pct: '4.53',
+                            exit_reason: null,
+                            approval_expires_at: nowIso,
+                            opened_at: nowIso,
+                            closed_at: null,
+                            created_at: nowIso,
+                            updated_at: nowIso,
+                            targets: [
+                                {
+                                    id: '44444444-4444-4444-8444-444444444441',
+                                    target_index: 1,
+                                    target_price: '96500.00',
+                                    allocation_pct: '50.00',
+                                    planned_qty: '0.050',
+                                    executed_qty: '0.050',
+                                    avg_fill_price: '96500.00',
+                                    status: 'HIT',
+                                    sl_action_on_hit: 'MOVE_TO_BREAKEVEN',
+                                    hit_at: nowIso,
+                                },
+                                {
+                                    id: '44444444-4444-4444-8444-444444444442',
+                                    target_index: 2,
+                                    target_price: '98500.00',
+                                    allocation_pct: '50.00',
+                                    planned_qty: '0.050',
+                                    executed_qty: '0.000',
+                                    avg_fill_price: null,
+                                    status: 'PENDING',
+                                    sl_action_on_hit: 'NONE',
+                                    hit_at: null,
+                                },
+                            ],
+                        },
+                    ],
+                }),
+            });
+        });
+
+        const tradesResponsePromise = page.waitForResponse(
+            (res) => res.url().includes('/api/v1/trades') && res.url().includes('include_targets=true'),
+        );
+
+        await page.goto(`${BASE_URL}/chart?symbol=BTCUSDT`, { waitUntil: 'load' });
+        await tradesResponsePromise;
+
+        expect(capturedQuery).toContain('status=ACTIVE');
+        expect(capturedQuery).toContain('include_targets=true');
+        expect(capturedQuery).toMatch(/instrument_id=\d+/);
+
+        const settingsButton = page.locator('button[aria-label="Chart settings"]:visible').first();
+        await expect(settingsButton).toBeVisible({ timeout: 10000 });
+        await settingsButton.click();
+
+        const positionsToggle = page.getByRole('button', { name: /Positions/i });
+        await expect(positionsToggle).toBeVisible();
+        await expect(positionsToggle).toHaveAttribute('aria-pressed', 'true');
+        await expect(positionsToggle).toContainText('1');
+
+        await positionsToggle.click();
+        await expect(positionsToggle).toHaveAttribute('aria-pressed', 'false');
+
+        await positionsToggle.click();
+        await expect(positionsToggle).toHaveAttribute('aria-pressed', 'true');
+
+        expect(pageErrors).toEqual([]);
+        expect(consoleErrors).toEqual([]);
+    });
 });

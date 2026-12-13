@@ -125,6 +125,7 @@ sequenceDiagram
 3. `app` (`GET /ws`, authenticated + Origin-checked) runs `CandlePubSubHub`:
    - Auto-subscribes the authenticated socket to private channels (`alert:user:{uid}`, `trade:user:{uid}`, `risk:user:{uid}`).
    - Rejects client attempts to subscribe to arbitrary `*:user:*` channels (cross-tenant isolation) and caps subscriptions at `MAX_SUBSCRIPTIONS = 64`.
+4. `/chart` queries `GET /api/v1/trades?status=ACTIVE&instrument_id=<id>&include_targets=true` and listens to `trade_update` frames on `trade:user:{uid}` (debounced) to render live position overlays (Entry with live PnL, `current_stop_loss`, remaining multi-TP targets, shaded Risk/Reward zones, and `opened_at` candle markers), auto-hidden during Replay Mode.
 
 ---
 

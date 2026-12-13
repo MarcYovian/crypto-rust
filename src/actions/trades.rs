@@ -45,6 +45,8 @@ pub struct TradeSummaryDto {
     pub closed_at: Option<Timestamp>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<TradeTargetDto>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -150,6 +152,8 @@ pub struct TradeDetailDto {
 pub async fn list_for_user(
     user_id: u64,
     status: Option<&str>,
+    instrument_id: Option<i32>,
+    include_targets: bool,
     page: u64,
     limit: u64,
 ) -> laravel::Result<(Vec<TradeSummaryDto>, PaginationMeta)> {
@@ -163,6 +167,7 @@ pub async fn list_for_user(
 
     let paginator = Trade::query()
         .filter(Trade::user_id.eq(user_id))
+        .filter(instrument_id.map(|id| Trade::instrument_id.eq(id)))
         .filter(active_only.then(|| {
             Trade::status.is_in([
                 "PENDING_APPROVAL",
@@ -204,6 +209,24 @@ pub async fn list_for_user(
         }
     }
 
+    let mut targets_by_trade: HashMap<Uuid, Vec<TradeTargetDto>> = HashMap::new();
+    if include_targets && !trades.is_empty() {
+        let trade_ids: Vec<Uuid> = trades.iter().map(|t| t.id).collect();
+        let target_rows = TradeTarget::query()
+            .filter(TradeTarget::trade_id.is_in(trade_ids))
+            .order_by(TradeTarget::target_index.asc())
+            .get()
+            .await?;
+
+        for target in target_rows {
+            let trade_id = target.trade_id;
+            targets_by_trade
+                .entry(trade_id)
+                .or_default()
+                .push(to_target_dto(target));
+        }
+    }
+
     let items = trades
         .into_iter()
         .map(|trade| {
@@ -213,6 +236,11 @@ pub async fn list_for_user(
                 .cloned()
                 .unwrap_or_default();
             let symbol = trade.instrument.ticker.clone();
+            let targets = if include_targets {
+                Some(targets_by_trade.remove(&trade.id).unwrap_or_default())
+            } else {
+                None
+            };
 
             TradeSummaryDto {
                 id: trade.id,
@@ -246,11 +274,27 @@ pub async fn list_for_user(
                 closed_at: trade.closed_at,
                 created_at: trade.created_at,
                 updated_at: trade.updated_at,
+                targets,
             }
         })
         .collect();
 
     Ok((items, pagination))
+}
+
+fn to_target_dto(t: TradeTarget) -> TradeTargetDto {
+    TradeTargetDto {
+        id: t.id,
+        target_index: t.target_index,
+        target_price: t.target_price,
+        allocation_pct: t.allocation_pct,
+        planned_qty: t.planned_qty,
+        executed_qty: t.executed_qty,
+        avg_fill_price: t.avg_fill_price,
+        status: t.status,
+        sl_action_on_hit: t.sl_action_on_hit,
+        hit_at: t.hit_at,
+    }
 }
 
 pub async fn find_detail_for_user(user: &User, id: Uuid) -> laravel::Result<TradeDetailDto> {
@@ -307,21 +351,7 @@ pub async fn find_detail_for_user(user: &User, id: Uuid) -> laravel::Result<Trad
             });
     }
 
-    let target_dtos = targets
-        .into_iter()
-        .map(|t| TradeTargetDto {
-            id: t.id,
-            target_index: t.target_index,
-            target_price: t.target_price,
-            allocation_pct: t.allocation_pct,
-            planned_qty: t.planned_qty,
-            executed_qty: t.executed_qty,
-            avg_fill_price: t.avg_fill_price,
-            status: t.status,
-            sl_action_on_hit: t.sl_action_on_hit,
-            hit_at: t.hit_at,
-        })
-        .collect();
+    let target_dtos = targets.into_iter().map(to_target_dto).collect();
 
     let order_dtos = orders
         .into_iter()

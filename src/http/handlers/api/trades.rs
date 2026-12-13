@@ -16,6 +16,9 @@ use crate::services::position_sizer::PositionSizerError;
 #[laravel::query]
 pub struct TradeListQuery {
     pub status: Option<String>,
+    pub instrument_id: Option<i32>,
+    #[default = false]
+    pub include_targets: bool,
     #[default = 1]
     #[validate(min_value(1))]
     pub page: u64,
@@ -29,7 +32,15 @@ pub async fn index(
     trace_id: TraceId,
     Query(query): Query<TradeListQuery>,
 ) -> laravel::Result<Response> {
-    let (items, pagination) = trades::list_for_user(user.id, query.status.as_deref(), query.page, query.limit).await?;
+    let (items, pagination) = trades::list_for_user(
+        user.id,
+        query.status.as_deref(),
+        query.instrument_id,
+        query.include_targets,
+        query.page,
+        query.limit,
+    )
+    .await?;
 
     Ok(ApiResponse::ok_paginated(items, pagination, trace_id.0))
 }
