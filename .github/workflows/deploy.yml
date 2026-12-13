@@ -70,11 +70,11 @@ jobs:
     deploy:
         name: Deploy to Homelab (Tailscale + SSH)
         needs: build-and-push
-        runs-on: ubuntu-latest
+        runs-on: ubuntu-24.04
         environment: production
         steps:
             - name: Connect to Tailscale
-              uses: tailscale/github-action@v3
+              uses: tailscale/github-action@v4
               with:
                   oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
                   oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
