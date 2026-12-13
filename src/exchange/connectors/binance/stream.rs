@@ -14,6 +14,7 @@ use crate::exchange::connectors::binance::parser::BinanceResponseParser;
 use crate::exchange::errors::ExchangeError;
 use crate::exchange::traits::{EventStream, StreamAdapter};
 use crate::exchange::types::NormalizedStreamEvent;
+use crate::services::crypto_vault::{mask_secret, redact_secret_in_text};
 
 pub const DEFAULT_BINANCE_WS_URL: &str = "wss://fstream.binance.com";
 pub const DEFAULT_BINANCE_TESTNET_WS_URL: &str = "wss://stream.binancefuture.com";
@@ -136,17 +137,36 @@ impl StreamState {
         }
     }
 
+    fn redacted_url(&self) -> String {
+        match &self.kind {
+            StreamKind::MarkPrice => self.adapter.mark_price_url(),
+            StreamKind::UserData(key) => self.adapter.user_data_url(&mask_secret(key)),
+        }
+    }
+
+    fn sanitize_error(&self, err: &dyn std::fmt::Display) -> String {
+        let raw = err.to_string();
+        match &self.kind {
+            StreamKind::MarkPrice => raw,
+            StreamKind::UserData(key) => redact_secret_in_text(&raw, key),
+        }
+    }
+
     /// Reads and parses one frame, appending any normalized events to `pending`.
     /// Returns `false` when the connection should be dropped and re-established.
     async fn read_frame(&mut self) -> bool {
-        let Some(conn) = self.conn.as_mut() else {
-            return false;
+        let frame_res = {
+            let Some(conn) = self.conn.as_mut() else {
+                return false;
+            };
+            tokio::time::timeout(WS_READ_IDLE_TIMEOUT, conn.next()).await
         };
 
-        let frame = match tokio::time::timeout(WS_READ_IDLE_TIMEOUT, conn.next()).await {
+        let frame = match frame_res {
             Ok(Some(Ok(frame))) => frame,
             Ok(Some(Err(err))) => {
-                tracing::warn!(error = %err, "Binance stream read error");
+                let safe_err = self.sanitize_error(&err);
+                tracing::warn!(error = %safe_err, "Binance stream read error");
                 return false;
             }
             Ok(None) => {
@@ -161,8 +181,15 @@ impl StreamState {
 
         match frame {
             Message::Ping(payload) => {
-                if let Err(err) = conn.send(Message::Pong(payload)).await {
-                    tracing::warn!(error = %err, "Failed to send pong on Binance stream");
+                let pong_res = {
+                    let Some(conn) = self.conn.as_mut() else {
+                        return false;
+                    };
+                    conn.send(Message::Pong(payload)).await
+                };
+                if let Err(err) = pong_res {
+                    let safe_err = self.sanitize_error(&err);
+                    tracing::warn!(error = %safe_err, "Failed to send pong on Binance stream");
                     return false;
                 }
                 true
@@ -206,14 +233,16 @@ impl StreamState {
 
     async fn connect(&mut self) {
         let url = self.url();
+        let safe_url = self.redacted_url();
         match connect_async(url.as_str()).await {
             Ok((conn, _)) => {
-                tracing::info!(url = %url, "Connected to Binance stream");
+                tracing::info!(url = %safe_url, "Connected to Binance stream");
                 self.conn = Some(conn);
                 self.attempt = 0;
             }
             Err(err) => {
-                tracing::warn!(url = %url, error = %err, "Binance stream connect failed");
+                let safe_err = self.sanitize_error(&err);
+                tracing::warn!(url = %safe_url, error = %safe_err, "Binance stream connect failed");
                 self.conn = None;
                 let delay = reconnect_delay(self.attempt);
                 self.attempt = self.attempt.saturating_add(1);
@@ -290,7 +319,9 @@ fn env_non_empty(key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::reconnect_delay;
+    use std::collections::VecDeque;
+
+    use super::{BinanceStreamAdapter, StreamKind, StreamState, reconnect_delay};
 
     #[test]
     fn reconnect_delay_is_capped_below_three_seconds() {
@@ -299,5 +330,27 @@ mod tests {
         assert_eq!(reconnect_delay(2).as_millis(), 400);
         assert!(reconnect_delay(10) <= std::time::Duration::from_millis(3_000));
         assert!(reconnect_delay(u32::MAX) <= std::time::Duration::from_millis(3_000));
+    }
+
+    #[test]
+    fn user_stream_redacts_listen_key_in_url_and_errors() {
+        let listen_key = "test_listen_key_0000_suffix";
+        let state = StreamState {
+            adapter: BinanceStreamAdapter::new(false),
+            kind: StreamKind::UserData(listen_key.to_owned()),
+            conn: None,
+            pending: VecDeque::new(),
+            attempt: 0,
+            exhausted: false,
+        };
+
+        let safe_url = state.redacted_url();
+        assert_eq!(safe_url, "wss://fstream.binance.com/ws/test...ffix");
+        assert!(!safe_url.contains(listen_key));
+
+        let raw_err = format!("WebSocket handshake failed at wss://fstream.binance.com/ws/{listen_key}");
+        let safe_err = state.sanitize_error(&raw_err);
+        assert!(!safe_err.contains(listen_key));
+        assert!(safe_err.contains("test...ffix"));
     }
 }

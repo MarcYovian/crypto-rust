@@ -4,6 +4,7 @@ use app::http::handlers::ws::CandlePubSubHub;
 use app::models::{Instrument, PriceAlert, User, UserTelegramIdentity};
 use app::services::binance_market_stream::TickerSnapshot;
 use app::services::price_alert_evaluator::{PriceAlertEvaluator, TriggeredAlertEvent};
+use app::services::redis_ns;
 use laravel::db;
 use laravel::numeric::Decimal as DbDecimal;
 use laravel::redis::{self, Subscription};
@@ -110,7 +111,7 @@ async fn alerts_crud_lifecycle_lists_filters_orders_and_publishes_reload(app: Ap
     let other_instrument = Instrument::factory().binance().create().await?;
 
     let mut reload = redis::default_connection()?
-        .subscribe(app::actions::alerts::ALERTS_RELOAD_CHANNEL)
+        .subscribe(redis_ns::channel(app::actions::alerts::ALERTS_RELOAD_CHANNEL))
         .await?;
 
     let create_res = app

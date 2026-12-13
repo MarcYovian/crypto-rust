@@ -13,10 +13,7 @@ pub struct ChartQuery {
     pub instrument_id: Option<i32>,
 }
 
-pub async fn index(
-    Authenticated(user): Authenticated<User>,
-    Query(query): Query<ChartQuery>,
-) -> laravel::Result<Page> {
+pub async fn index(Authenticated(user): Authenticated<User>, Query(query): Query<ChartQuery>) -> laravel::Result<Page> {
     let mut instruments = instruments::list_active(None).await?;
     let layouts = layouts::list_for_user(user.id).await?;
 

@@ -3,6 +3,7 @@ pub mod autopilot;
 pub mod candles;
 pub mod credentials;
 pub mod drawings;
+pub mod exchange_balance;
 pub mod execution;
 pub mod instrument_stats;
 pub mod instruments;

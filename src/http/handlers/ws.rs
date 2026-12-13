@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use laravel::auth::Authenticated;
+use laravel::axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use laravel::axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use laravel::axum::http::{HeaderMap, Uri, header};
+use laravel::axum::response::IntoResponse;
 use laravel::prelude::*;
 use laravel::redis::{self, Subscription};
 use laravel::task;
@@ -15,11 +18,36 @@ use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 
 use crate::models::User;
 use crate::services::kline_aggregator::ChartTimeframe;
+use crate::services::redis_ns;
 
 const MAX_SUBSCRIPTIONS: usize = 64;
 const BROADCAST_CAPACITY: usize = 256;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
-const REDIS_PATTERNS: [&str; 5] = ["candle:*", "ticker:*", "alert:user:*", "trade:user:*", "risk:user:*"];
+const BASE_REDIS_PATTERNS: [&str; 5] = ["candle:*", "ticker:*", "alert:user:*", "trade:user:*", "risk:user:*"];
+const TEST_REDIS_PATTERNS: [&str; 5] = [
+    "t:*:candle:*",
+    "t:*:ticker:*",
+    "t:*:alert:user:*",
+    "t:*:trade:user:*",
+    "t:*:risk:user:*",
+];
+
+fn redis_patterns() -> Vec<String> {
+    let mut patterns: Vec<String> = BASE_REDIS_PATTERNS
+        .iter()
+        .chain(TEST_REDIS_PATTERNS.iter())
+        .map(|p| (*p).to_owned())
+        .collect();
+
+    let prefix = redis_ns::current_prefix();
+    if !prefix.is_empty() && !prefix.starts_with("t:") {
+        for base in BASE_REDIS_PATTERNS {
+            patterns.push(format!("{prefix}{base}"));
+        }
+    }
+
+    patterns
+}
 
 static HUB: OnceLock<Arc<CandlePubSubHub>> = OnceLock::new();
 
@@ -46,34 +74,40 @@ impl CandlePubSubHub {
             return Ok(());
         }
 
-        let subscription = redis::default_connection()?.psubscribe(&REDIS_PATTERNS).await?;
+        let patterns = redis_patterns();
+        let subscription = redis::default_connection()?.psubscribe(&patterns).await?;
         let hub = Self::global();
 
         *listener = Some(task::spawn(async move {
-            hub.forward_redis(subscription).await;
+            hub.forward_redis(subscription, patterns).await;
         }));
 
         Ok(())
     }
 
     pub async fn subscribe(&self, channel: &str) -> broadcast::Receiver<String> {
+        let namespaced = redis_ns::channel(channel);
         let mut senders = self.senders.write().await;
 
         senders
-            .entry(channel.to_owned())
+            .entry(namespaced)
             .or_insert_with(|| broadcast::channel(BROADCAST_CAPACITY).0)
             .subscribe()
     }
 
     pub async fn unsubscribe(&self, channel: &str) {
+        let namespaced = redis_ns::channel(channel);
         let mut senders = self.senders.write().await;
 
-        if senders.get(channel).is_some_and(|sender| sender.receiver_count() == 0) {
-            senders.remove(channel);
+        if senders
+            .get(&namespaced)
+            .is_some_and(|sender| sender.receiver_count() == 0)
+        {
+            senders.remove(&namespaced);
         }
     }
 
-    async fn forward_redis(self: &Arc<Self>, mut subscription: Subscription) {
+    async fn forward_redis(self: &Arc<Self>, mut subscription: Subscription, patterns: Vec<String>) {
         loop {
             while let Some(message) = subscription.next().await {
                 let channel = message.channel().to_owned();
@@ -95,7 +129,7 @@ impl CandlePubSubHub {
                     }
                 };
 
-                match connection.psubscribe(&REDIS_PATTERNS).await {
+                match connection.psubscribe(&patterns).await {
                     Ok(next) => {
                         subscription = next;
                         break;
@@ -109,13 +143,82 @@ impl CandlePubSubHub {
     }
 }
 
-pub async fn connect(Authenticated(user): Authenticated<User>, ws: WebSocketUpgrade) -> laravel::Result<Response> {
+fn is_allowed_ws_origin(headers: &HeaderMap) -> bool {
+    is_allowed_ws_origin_against(headers, laravel::config().app.url.as_str())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]" || host == "::1"
+}
+
+fn is_allowed_ws_origin_against(headers: &HeaderMap, app_url: &str) -> bool {
+    let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| Uri::try_from(v).ok())
+    else {
+        return false;
+    };
+
+    let Ok(app_uri) = Uri::try_from(app_url) else {
+        return false;
+    };
+
+    match (
+        origin.scheme(),
+        origin.authority(),
+        app_uri.scheme(),
+        app_uri.authority(),
+    ) {
+        (Some(orig_scheme), Some(orig_auth), Some(app_scheme), Some(app_auth)) => {
+            if orig_scheme != app_scheme {
+                return false;
+            }
+            if orig_auth.as_str().eq_ignore_ascii_case(app_auth.as_str()) {
+                return true;
+            }
+            is_loopback_host(orig_auth.host())
+                && is_loopback_host(app_auth.host())
+                && orig_auth.port_u16() == app_auth.port_u16()
+        }
+        _ => false,
+    }
+}
+
+pub async fn connect(
+    Authenticated(user): Authenticated<User>,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> laravel::Result<Response> {
+    if headers.contains_key(header::ORIGIN) && !is_allowed_ws_origin(&headers) {
+        laravel::abort!(403, "Forbidden WebSocket origin.");
+    }
+
+    let ws = match ws {
+        Ok(ws) => ws,
+        Err(rejection @ WebSocketUpgradeRejection::ConnectionNotUpgradable(_)) => {
+            if !is_allowed_ws_origin(&headers) {
+                laravel::abort!(403, "Forbidden WebSocket origin.");
+            }
+            return Ok(Response::from_http(rejection.into_response()));
+        }
+        Err(rejection) => return Ok(Response::from_http(rejection.into_response())),
+    };
+
+    if !is_allowed_ws_origin(&headers) {
+        laravel::abort!(403, "Forbidden WebSocket origin.");
+    }
+
     let hub = CandlePubSubHub::global();
     hub.ensure_redis_listener().await?;
 
-    Ok(Response::from_http(
-        ws.on_upgrade(move |socket| handle_socket(socket, hub, user.id)),
-    ))
+    let context = laravel::context::Context::current();
+    Ok(Response::from_http(ws.on_upgrade(move |socket| async move {
+        match context {
+            Some(ctx) => ctx.scope(handle_socket(socket, hub, user.id)).await,
+            None => handle_socket(socket, hub, user.id).await,
+        }
+    })))
 }
 
 async fn spawn_channel_forwarder(
@@ -340,5 +443,24 @@ mod tests {
             parse_command(r#"{"action":"subscribe","channel":"ticker","symbol":"BTC-USDT"}"#),
             Err("Symbol must be 1 to 32 alphanumeric characters.".to_owned())
         );
+    }
+
+    #[test]
+    fn ws_origin_validation_accepts_matching_app_url_and_rejects_missing_or_mismatched() {
+        let mut headers = HeaderMap::new();
+        assert!(!is_allowed_ws_origin_against(&headers, "https://app.example.com"));
+
+        headers.insert(header::ORIGIN, "https://app.example.com".parse().unwrap());
+        assert!(is_allowed_ws_origin_against(&headers, "https://app.example.com"));
+        assert!(is_allowed_ws_origin_against(&headers, "https://APP.EXAMPLE.COM/chart"));
+
+        headers.insert(header::ORIGIN, "http://app.example.com".parse().unwrap());
+        assert!(!is_allowed_ws_origin_against(&headers, "https://app.example.com"));
+
+        headers.insert(header::ORIGIN, "https://evil.example.com".parse().unwrap());
+        assert!(!is_allowed_ws_origin_against(&headers, "https://app.example.com"));
+
+        headers.insert(header::ORIGIN, "null".parse().unwrap());
+        assert!(!is_allowed_ws_origin_against(&headers, "https://app.example.com"));
     }
 }

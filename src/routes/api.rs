@@ -1,12 +1,13 @@
 use laravel::auth::Authenticate;
 use laravel::cookie::EncryptCookies;
+use laravel::http::middleware::{PreventRequestForgery, Throttle};
 use laravel::prelude::*;
 use laravel::session::StartSession;
 use serde_json::json;
 
 use crate::http::handlers::api::{
-    alerts, candles, credentials, drawings, health, instruments, internal, layouts, market, risk, signals, trades,
-    users, watchlists, webhooks,
+    alerts, candles, credentials, drawings, exchange_balance, health, instruments, internal, layouts, market, risk,
+    signals, trades, users, watchlists, webhooks,
 };
 use crate::http::middleware::{InternalTokenMiddleware, TelegramSecretMiddleware};
 
@@ -16,28 +17,41 @@ pub fn routes(route: &mut Router) {
     route.prefix("/v1").group(|route| {
         route.get("/health/live", health::live);
         route.get("/health/ready", health::ready);
-        route
-            .post("/webhooks/telegram", webhooks::telegram)
-            .middleware(TelegramSecretMiddleware);
+        route.post("/webhooks/telegram", webhooks::telegram).middleware((
+            TelegramSecretMiddleware,
+            Throttle::per_minute(60).bucket("telegram-webhook"),
+        ));
         route
             .post("/internal/stream-events", internal::stream_events)
             .middleware(InternalTokenMiddleware);
 
         route
-            .middleware((EncryptCookies::default(), StartSession, Authenticate))
+            .middleware((
+                EncryptCookies::default(),
+                StartSession,
+                PreventRequestForgery::default(),
+                Authenticate,
+            ))
             .group(|route| {
                 route.get("/users/me", users::me);
                 route.get("/users/audit-logs", users::audit_logs);
                 route.put("/users/settings", users::update_settings);
                 route.put("/users/profile", users::update_profile);
-                route.put("/users/password", users::update_password);
+                route
+                    .put("/users/password", users::update_password)
+                    .middleware(Throttle::per_minute(5).bucket("api-password"));
                 route.post("/users/telegram/link-token", users::create_telegram_link_token);
                 route.delete("/users/telegram", users::unlink_telegram);
 
                 route.get("/users/credentials", credentials::index);
-                route.post("/users/credentials", credentials::store);
+                route
+                    .post("/users/credentials", credentials::store)
+                    .middleware(Throttle::per_minute(5).bucket("api-credentials"));
                 route.post("/users/credentials/{id}/default", credentials::set_default);
                 route.delete("/users/credentials/{id}", credentials::destroy);
+                route
+                    .get("/exchanges/balance", exchange_balance::show)
+                    .middleware(Throttle::per_minute(30).bucket("api-exchange-balance"));
 
                 route.get("/risk/status", risk::status);
                 route.post("/risk/reset-circuit-breaker", risk::reset_circuit_breaker);

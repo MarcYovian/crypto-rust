@@ -235,7 +235,7 @@ pub async fn build_connector_for_account(
             key_salt: secret.key_salt,
             encryption_version: secret.encryption_version,
         };
-        let decrypted = CryptoVault::decrypt_credentials(account.user_id, &encrypted)?;
+        let decrypted = CryptoVault::decrypt_credentials_async(account.user_id, encrypted).await?;
         let creds = ExchangeCredentials::new(decrypted.api_key, decrypted.api_secret, decrypted.passphrase);
         return Ok(registry.build_authenticated(provider, account.is_testnet, creds)?);
     }
@@ -596,6 +596,7 @@ async fn approve_and_execute_trade_inner(
     let mut trade = Trade::find_or_fail(trade_id).await?;
     user.authorize(TradePolicy::update, &trade).await?;
     risk::assert_trading_allowed(user.id, trade.exchange_account_id).await?;
+    risk::assert_within_concurrent_trade_limit(user.id).await?;
 
     if trade.status != "PENDING_APPROVAL" {
         return Err(ExecutionError::InvalidTradeState {
@@ -794,7 +795,11 @@ async fn approve_and_execute_trade_inner(
         .map(|qty| to_laravel_decimal(*qty))
         .collect::<Result<Vec<_>, _>>()?;
 
-    laravel::db::transaction(async |_| {
+    let limit_outcome = laravel::db::transaction(async |_| {
+        if let Err(err) = risk::assert_within_concurrent_trade_limit(user.id).await {
+            return Ok::<Result<(), RiskActionError>, laravel::Error>(Err(err));
+        }
+
         update!(trade {
             status: "EXECUTING",
             lot_size: lot_db.clone(),
@@ -814,9 +819,10 @@ async fn approve_and_execute_trade_inner(
             .await?;
         }
 
-        Ok::<_, laravel::Error>(())
+        Ok::<Result<(), RiskActionError>, laravel::Error>(Ok(()))
     })
     .await?;
+    limit_outcome?;
 
     let margin_type = MarginType::from_str(&trade.margin_mode).unwrap_or(MarginType::Crossed);
     if let Err(err) = connector.set_margin_type(&instrument.ticker, margin_type).await {

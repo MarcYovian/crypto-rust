@@ -53,6 +53,9 @@ pub enum RiskActionError {
     #[error("Trading bot is currently paused in your profile settings.")]
     BotPaused,
 
+    #[error("Maximum concurrent active trades limit ({limit}) reached ({active} active).")]
+    MaxConcurrentTradesReached { active: i64, limit: i32 },
+
     #[error("{0}")]
     Laravel(laravel::Error),
 }
@@ -221,6 +224,45 @@ pub async fn assert_trading_allowed(user_id: u64, exchange_account_id: Uuid) -> 
                 );
             }
         }
+    }
+
+    Ok(())
+}
+
+pub async fn assert_within_concurrent_trade_limit(user_id: u64) -> Result<(), RiskActionError> {
+    let uid = i64::try_from(user_id).map_err(|_| laravel::Error::msg("invalid user_id"))?;
+
+    let breach = db::transaction(async |tx| {
+        db::query!(tx, "SELECT id FROM users WHERE id = {uid} FOR UPDATE")
+            .select_one()
+            .await?;
+
+        let max_concurrent = UserTradingProfile::find(user_id)
+            .await?
+            .map(|profile| profile.max_concurrent_trades)
+            .unwrap_or(3)
+            .max(0);
+
+        let active_count: i64 = db::query!(
+            tx,
+            "SELECT COUNT(*) FROM trades
+             WHERE user_id = {uid}
+               AND status IN ('EXECUTING', 'WAITING_ENTRY', 'OPEN', 'PARTIALLY_CLOSED')"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(0);
+
+        if active_count >= i64::from(max_concurrent) {
+            return Ok::<_, laravel::Error>(Some((active_count, max_concurrent)));
+        }
+
+        Ok::<_, laravel::Error>(None)
+    })
+    .await?;
+
+    if let Some((active, limit)) = breach {
+        return Err(RiskActionError::MaxConcurrentTradesReached { active, limit });
     }
 
     Ok(())
@@ -594,6 +636,12 @@ pub async fn reset_circuit_breaker(
     let account = ExchangeAccount::find_or_fail(exchange_account_id).await?;
     user.authorize(ExchangeAccountPolicy::update, &account).await?;
 
+    if let Some(profile) = UserTradingProfile::find(user.id).await?
+        && profile.is_bot_paused
+    {
+        return Err(RiskActionError::BotPaused);
+    }
+
     let lock_key = redis_risk::reset_lock_key(exchange_account_id);
     let lock_token = match redis_risk::acquire_lock(&lock_key, 10).await {
         Ok(Some(token)) => Some(token),
@@ -676,24 +724,24 @@ pub async fn reset_circuit_breaker(
     })
     .await;
 
-    if tx_result.is_ok() {
-        if let Err(err) = redis_risk::clear_circuit_breaker_data(exchange_account_id).await {
-            tracing::warn!(
-                exchange_account_id = %exchange_account_id,
-                error = %err,
-                "Failed to clear Redis circuit breaker data"
-            );
-        }
+    if tx_result.is_ok()
+        && let Err(err) = redis_risk::clear_circuit_breaker_data(exchange_account_id).await
+    {
+        tracing::warn!(
+            exchange_account_id = %exchange_account_id,
+            error = %err,
+            "Failed to clear Redis circuit breaker data"
+        );
     }
 
-    if let Some(token) = lock_token {
-        if let Err(err) = redis_risk::release_lock(&lock_key, &token).await {
-            tracing::warn!(
-                exchange_account_id = %exchange_account_id,
-                error = %err,
-                "Failed to release Redis reset lock"
-            );
-        }
+    if let Some(token) = lock_token
+        && let Err(err) = redis_risk::release_lock(&lock_key, &token).await
+    {
+        tracing::warn!(
+            exchange_account_id = %exchange_account_id,
+            error = %err,
+            "Failed to release Redis reset lock"
+        );
     }
 
     tx_result?;

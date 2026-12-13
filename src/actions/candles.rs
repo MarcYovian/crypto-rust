@@ -16,7 +16,7 @@ use crate::services::binance_market_stream::{
     parse_rest_klines_preserving_open, upsert_candles_1m,
 };
 use crate::services::kline_aggregator::{CandleBar, ChartTimeframe};
-use crate::services::redis_lock;
+use crate::services::{redis_lock, redis_ns};
 
 const HYDRATION_LOCK_TTL_SECS: u64 = 15;
 const HYDRATION_LOCK_WAIT_ATTEMPTS: usize = 5;
@@ -24,6 +24,8 @@ const HYDRATION_LOCK_WAIT_INTERVAL: Duration = Duration::from_millis(200);
 const FAST_PATH_CACHE_TTL_SECS: u64 = 15;
 const HYDRATED_MARKER_TTL_SECS: u64 = 10;
 const MAX_1M_HYDRATION_REQUESTS: usize = 3;
+const MIN_DB_EPOCH_SECS: i64 = -62_135_596_800;
+const MAX_DB_EPOCH_SECS: i64 = 253_402_300_799;
 
 #[derive(Debug, db::FromRow)]
 struct CandleRow {
@@ -90,6 +92,7 @@ async fn query_db_bars(
     limit: i64,
     now_secs: i64,
 ) -> laravel::Result<Vec<CandleBar>> {
+    let to = to.map(|ts| ts.clamp(MIN_DB_EPOCH_SECS, MAX_DB_EPOCH_SECS));
     let rows = match tf {
         ChartTimeframe::M1 => load_1m(instrument_id, to, limit).await?,
         ChartTimeframe::M3 => load_3m(instrument_id, to, limit).await?,
@@ -120,12 +123,12 @@ async fn hydrate_bars_with_single_flight(
 ) -> laravel::Result<Vec<CandleBar>> {
     let end_secs = to.unwrap_or(now_secs);
     let end_ms = match to {
-        Some(ts) => ts * 1_000 - 1,
-        None => now_secs * 1_000,
+        Some(ts) => ts.saturating_mul(1_000).saturating_sub(1),
+        None => now_secs.saturating_mul(1_000),
     };
     let window_secs = limit.saturating_mul(tf.seconds());
     let start_secs = tf.bucket_start(end_secs.saturating_sub(window_secs));
-    let mut start_ms = start_secs * 1_000;
+    let mut start_ms = start_secs.saturating_mul(1_000);
     if let Some(onboard) = instrument.onboard_date {
         start_ms = start_ms.max(onboard.as_millisecond());
     }
@@ -133,15 +136,23 @@ async fn hydrate_bars_with_single_flight(
         return Ok(current_bars);
     }
 
-    let total_minutes = (((end_ms - start_ms) / 60_000) + 1).max(1) as usize;
+    let total_minutes = ((end_ms.saturating_sub(start_ms) / 60_000).saturating_add(1)).max(1) as usize;
     let est_1m_reqs = total_minutes.div_ceil(KLINES_PAGE_LIMIT);
     let hydrate_1m = tf == ChartTimeframe::M1
         || (tf.seconds() < ChartTimeframe::H1.seconds() && est_1m_reqs <= MAX_1M_HYDRATION_REQUESTS);
 
     let to_bucket = tf.bucket_start(end_secs);
-    let lock_key = format!("candle_fetch:{}:{}:{to_bucket}", instrument.id, tf.as_str());
-    let fast_cache_key = format!("candle_fast:{}:{}:{to_bucket}:{limit}", instrument.id, tf.as_str());
-    let done_marker_key = format!("candle_hydrated:{}:{}:{to_bucket}:{limit}", instrument.id, tf.as_str());
+    let lock_key = build_candle_fetch_lock_key(instrument.id, tf, to_bucket);
+    let fast_cache_key = redis_ns::key(&format!(
+        "candle_fast:{}:{}:{to_bucket}:{limit}",
+        instrument.id,
+        tf.as_str()
+    ));
+    let done_marker_key = redis_ns::key(&format!(
+        "candle_hydrated:{}:{}:{to_bucket}:{limit}",
+        instrument.id,
+        tf.as_str()
+    ));
 
     if !hydrate_1m && let Some(cached) = read_cached_bars(&fast_cache_key).await {
         return Ok(merge_bar_slices(current_bars, cached, limit));
@@ -239,11 +250,7 @@ async fn execute_hydration_fetch(
     if hydrate_1m {
         let mut cursor_start_ms = start_ms;
         let mut fetched_closed = Vec::new();
-        let max_pages = if tf == ChartTimeframe::M1 {
-            usize::MAX
-        } else {
-            MAX_1M_HYDRATION_REQUESTS
-        };
+        let max_pages = MAX_1M_HYDRATION_REQUESTS;
 
         for _ in 0..max_pages {
             if cursor_start_ms > end_ms {
@@ -332,7 +339,7 @@ async fn merge_live_redis_bar(
     to: Option<i64>,
     bars: &mut Vec<CandleBar>,
 ) -> laravel::Result<()> {
-    let key = format!("live:{ticker}:{}", tf.as_str());
+    let key = redis_ns::key(&format!("live:{ticker}:{}", tf.as_str()));
 
     if let Some(payload) = redis::get(&key).await?
         && let Ok(live) = serde_json::from_str::<RedisCandlePayload>(&payload)
@@ -361,22 +368,23 @@ async fn merge_live_redis_bar(
 }
 
 pub fn build_candle_fetch_lock_key(instrument_id: i32, tf: ChartTimeframe, to_bucket: i64) -> String {
-    format!("candle_fetch:{instrument_id}:{}:{to_bucket}", tf.as_str())
+    redis_ns::key(&format!("candle_fetch:{instrument_id}:{}:{to_bucket}", tf.as_str()))
 }
 
 async fn read_cached_bars(key: &str) -> Option<Vec<CandleBar>> {
-    let raw = redis::get(key).await.ok().flatten()?;
+    let raw = redis::get(redis_ns::key(key)).await.ok().flatten()?;
     serde_json::from_str::<Vec<CandleBar>>(&raw).ok()
 }
 
 async fn write_cached_bars(key: &str, bars: &[CandleBar], ttl_secs: u64) {
+    let key = redis_ns::key(key);
     let Ok(json) = serde_json::to_string(bars) else {
         return;
     };
     let Ok(conn) = redis::default_connection() else {
         return;
     };
-    let _: laravel::Result<()> = conn.command("SET").arg(key).arg(json).arg("EX").arg(ttl_secs).await;
+    let _: laravel::Result<()> = conn.command("SET").arg(&key).arg(json).arg("EX").arg(ttl_secs).await;
 }
 
 fn aggregate_1m_bars(tf: ChartTimeframe, bars_1m: &[CandleBar], now_secs: i64) -> Vec<CandleBar> {

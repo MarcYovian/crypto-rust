@@ -13,9 +13,9 @@ use crate::exchange::errors::ExchangeError;
 use crate::exchange::traits::ExchangeConnector;
 use crate::exchange::types::{
     AccountConfig, AccountSnapshot, CandleBar, CredentialVerification, ExchangeCredentials, ExchangeProvider,
-    FundingRatePoint, FundingRateRequest, KlinesRequest, LeverageBracket, MarginType, MarkPriceQuote,
-    OpenInterestPoint, OpenInterestRequest, OrderCategory, OrderQuery, PlaceOrderRequest, PositionInfo, SymbolRules,
-    UnifiedOrder,
+    FundingRatePoint, FundingRateRequest, IncomeHistoryRequest, IncomeRecord, KlinesRequest, LeverageBracket,
+    MarginType, MarkPriceQuote, OpenInterestPoint, OpenInterestRequest, OrderCategory, OrderQuery, PlaceOrderRequest,
+    PositionInfo, SymbolRules, UnifiedOrder,
 };
 
 #[derive(Clone)]
@@ -536,6 +536,34 @@ impl ExchangeConnector for BinanceConnector {
             )
             .await?;
         BinanceResponseParser::parse_open_interest_hist(&body)
+    }
+
+    async fn get_income_history(&self, req: IncomeHistoryRequest) -> Result<Vec<IncomeRecord>, ExchangeError> {
+        if !self.client.has_credentials() {
+            return Err(ExchangeError::AuthenticationFailed);
+        }
+
+        let mut params = Vec::new();
+        if let Some(sym) = req.symbol.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("symbol".to_owned(), sym.to_ascii_uppercase()));
+        }
+        if let Some(ref income_type) = req.income_type {
+            params.push(("incomeType".to_owned(), income_type.as_binance_str().to_owned()));
+        }
+        if let Some(start) = req.start_time_ms {
+            params.push(("startTime".to_owned(), start.to_string()));
+        }
+        if let Some(end) = req.end_time_ms {
+            params.push(("endTime".to_owned(), end.to_string()));
+        }
+        let limit = req.limit.unwrap_or(1000).clamp(1, 1000);
+        params.push(("limit".to_owned(), limit.to_string()));
+
+        let body = self
+            .client
+            .send_fapi(Method::GET, "/fapi/v1/income", SecurityMode::Signed, params, true)
+            .await?;
+        BinanceResponseParser::parse_income_history(&body)
     }
 
     async fn create_user_stream_key(&self) -> Result<String, ExchangeError> {

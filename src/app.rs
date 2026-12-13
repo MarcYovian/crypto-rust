@@ -1,14 +1,24 @@
 use laravel::foundation::ApplicationBuilder;
 use laravel::{Application, inertia, model};
 
-use crate::http::middleware::{HandleInertiaRequests, TraceIdMiddleware};
+use crate::config::services::validate_runtime_config;
+use crate::exchange::ConnectorRegistry;
+use crate::http::middleware::{HandleInertiaRequests, SecurityHeadersMiddleware, TraceIdMiddleware};
 use crate::models::User;
 use crate::routes;
+use crate::services::redis_ns::RedisNamespace;
 
 pub fn configure() -> ApplicationBuilder {
     Application::configure()
         .with_migrations(laravel::db::migrations!("database/migrations"))
         .with_schema(laravel::db::schema!("database/schema"))
+        .with_config(|config, env| {
+            let explicit = env.get::<String>("REDIS_KEY_PREFIX");
+            config.set(RedisNamespace::from_env(config.app.env.as_str(), explicit.as_deref()));
+        })
+        .with_services(|app| {
+            app.instance(ConnectorRegistry::new());
+        })
         .with_auth(|auth, _| {
             auth.session::<model::Users<User>>();
         })
@@ -27,10 +37,17 @@ pub fn configure() -> ApplicationBuilder {
                 "172.16.0.0/12",
                 "192.168.0.0/16",
             ]);
-            middleware.append(TraceIdMiddleware);
+            middleware
+                .remove::<laravel::http::middleware::SecurityHeaders>()
+                .prepend(SecurityHeadersMiddleware)
+                .append(TraceIdMiddleware);
             middleware.web(|web| {
                 web.append(inertia::middleware(HandleInertiaRequests));
             });
+        })
+        .booted(|_app| async move {
+            validate_runtime_config(&laravel::config())?;
+            Ok(())
         })
         .with_errors(|errors, _| {
             errors.dont_flash(["api_key", "api_secret", "passphrase"]);

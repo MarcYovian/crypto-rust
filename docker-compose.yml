@@ -1,6 +1,6 @@
 services:
     app:
-        image: crypto-rust:prod
+        image: ${APP_IMAGE:-crypto-rust:prod}
         build:
             context: .
             target: prod
@@ -25,8 +25,7 @@ services:
             - '8.8.8.8'
 
     market_worker:
-        image: crypto-rust:prod
-        pull_policy: never
+        image: ${APP_IMAGE:-crypto-rust:prod}
         container_name: crypto_rust_market_worker
         restart: unless-stopped
         working_dir: /app
@@ -45,8 +44,7 @@ services:
             - '8.8.8.8'
 
     queue:
-        image: crypto-rust:prod
-        pull_policy: never
+        image: ${APP_IMAGE:-crypto-rust:prod}
         container_name: crypto_rust_queue
         restart: unless-stopped
         working_dir: /app
@@ -65,8 +63,7 @@ services:
             - '8.8.8.8'
 
     autopilot:
-        image: crypto-rust:prod
-        pull_policy: never
+        image: ${APP_IMAGE:-crypto-rust:prod}
         container_name: crypto_rust_autopilot
         restart: unless-stopped
         working_dir: /app
@@ -85,8 +82,7 @@ services:
             - '8.8.8.8'
 
     scheduler:
-        image: crypto-rust:prod
-        pull_policy: never
+        image: ${APP_IMAGE:-crypto-rust:prod}
         container_name: crypto_rust_scheduler
         restart: unless-stopped
         working_dir: /app

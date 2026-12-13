@@ -7,12 +7,12 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::exchange::errors::ExchangeError;
+use crate::exchange::errors::{ExchangeError, sanitize_upstream_message};
 use crate::exchange::types::{
     AccountBalanceDelta, AccountConfig, AccountPositionDelta, AccountSnapshot, CandleBar, FundingRatePoint,
-    LeverageBracket, MarginType, MarkPriceQuote, NormalizedStreamEvent, OpenInterestPoint, OrderCategory, OrderQuery,
-    OrderSide, OrderStatus, OrderType, PlaceOrderRequest, PositionInfo, PositionSide, SymbolRules, TimeInForce,
-    UnifiedOrder, WorkingType,
+    IncomeRecord, IncomeType, LeverageBracket, MarginType, MarkPriceQuote, NormalizedStreamEvent, OpenInterestPoint,
+    OrderCategory, OrderQuery, OrderSide, OrderStatus, OrderType, PlaceOrderRequest, PositionInfo, PositionSide,
+    SymbolRules, TimeInForce, UnifiedOrder, WorkingType,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -207,6 +207,22 @@ struct RawOpenInterestItem {
     sum_open_interest: Value,
     sum_open_interest_value: Value,
     timestamp: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawIncomeRecord {
+    #[serde(default)]
+    symbol: Option<String>,
+    income_type: String,
+    income: Value,
+    #[serde(default)]
+    asset: Option<String>,
+    #[serde(default)]
+    info: Option<String>,
+    time: i64,
+    #[serde(default)]
+    tran_id: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -980,6 +996,26 @@ impl BinanceResponseParser {
         Ok(points)
     }
 
+    pub fn parse_income_history(body: &str) -> Result<Vec<IncomeRecord>, ExchangeError> {
+        let items: Vec<RawIncomeRecord> = serde_json::from_str(body)
+            .map_err(|err| ExchangeError::UpstreamError(format!("Failed parsing income history: {err}")))?;
+
+        let mut records = Vec::with_capacity(items.len());
+        for item in items {
+            records.push(IncomeRecord {
+                symbol: item.symbol.unwrap_or_default().trim().to_ascii_uppercase(),
+                income_type: IncomeType::from_str(&item.income_type)?,
+                income: parse_decimal_value(&item.income, "income")?,
+                asset: item.asset.unwrap_or_default().trim().to_ascii_uppercase(),
+                info: item.info.unwrap_or_default(),
+                time_ms: item.time,
+                tran_id: parse_tran_id(item.tran_id.as_ref())?,
+            });
+        }
+
+        Ok(records)
+    }
+
     pub fn parse_listen_key(body: &str) -> Result<String, ExchangeError> {
         let parsed: RawListenKey = serde_json::from_str(body)
             .map_err(|err| ExchangeError::UpstreamError(format!("Failed parsing listenKey: {err}")))?;
@@ -1295,6 +1331,7 @@ impl BinanceErrorMapper {
         let retry_after_ms = parse_retry_after_ms(headers);
 
         if let Ok(parsed) = serde_json::from_str::<RawBinanceError>(body) {
+            let safe_msg = sanitize_upstream_message(&parsed.msg);
             return match parsed.code {
                 -1021 => ExchangeError::TimestampOutOfWindow,
                 -1022 | -2014 | -2015 => ExchangeError::AuthenticationFailed,
@@ -1303,41 +1340,41 @@ impl BinanceErrorMapper {
                 },
                 -1111 => ExchangeError::FilterViolation {
                     field: "precision".to_owned(),
-                    message: parsed.msg,
+                    message: safe_msg,
                 },
-                -1121 => ExchangeError::SymbolNotFound(parsed.msg),
+                -1121 => ExchangeError::SymbolNotFound(safe_msg),
                 -2011 | -2013 => ExchangeError::OrderNotFound,
                 -2018 | -2019 => ExchangeError::InsufficientMargin {
                     code: parsed.code,
-                    message: parsed.msg,
+                    message: safe_msg,
                 },
                 -2021 => ExchangeError::ImmediateTriggerRejected {
                     code: parsed.code,
-                    message: parsed.msg,
+                    message: safe_msg,
                 },
                 -4003 => ExchangeError::FilterViolation {
                     field: "quantity".to_owned(),
-                    message: parsed.msg,
+                    message: safe_msg,
                 },
                 -4014 => ExchangeError::FilterViolation {
                     field: "price".to_owned(),
-                    message: parsed.msg,
+                    message: safe_msg,
                 },
                 -4015 => ExchangeError::FilterViolation {
                     field: "client_order_id".to_owned(),
-                    message: parsed.msg,
+                    message: safe_msg,
                 },
                 -4061 | -4067 | -4068 => ExchangeError::PositionModeConflict {
                     code: parsed.code,
-                    message: parsed.msg,
+                    message: safe_msg,
                 },
                 -4164 => ExchangeError::FilterViolation {
                     field: "min_notional".to_owned(),
-                    message: parsed.msg,
+                    message: safe_msg,
                 },
                 -5047 => ExchangeError::AlgoOrderRejected {
                     code: parsed.code,
-                    message: parsed.msg,
+                    message: safe_msg,
                 },
                 other_code => {
                     if status.as_u16() == 429 || status.as_u16() == 418 {
@@ -1345,12 +1382,9 @@ impl BinanceErrorMapper {
                             retry_after_ms: retry_after_ms.unwrap_or(60_000),
                         }
                     } else if status.is_server_error() {
-                        ExchangeError::UpstreamUnavailable(
-                            status.as_u16(),
-                            format!("[code {other_code}] {}", parsed.msg),
-                        )
+                        ExchangeError::UpstreamUnavailable(status.as_u16(), format!("[code {other_code}] {safe_msg}"))
                     } else {
-                        ExchangeError::UpstreamError(format!("[code {other_code}] {}", parsed.msg))
+                        ExchangeError::UpstreamError(format!("[code {other_code}] {safe_msg}"))
                     }
                 }
             };
@@ -1361,8 +1395,18 @@ impl BinanceErrorMapper {
             418 | 429 => ExchangeError::RateLimited {
                 retry_after_ms: retry_after_ms.unwrap_or(60_000),
             },
-            500..=599 => ExchangeError::UpstreamUnavailable(status.as_u16(), truncate_body(body)),
-            _ => ExchangeError::UpstreamError(format!("HTTP {}: {}", status.as_u16(), truncate_body(body))),
+            500..=599 => ExchangeError::UpstreamUnavailable(
+                status.as_u16(),
+                status
+                    .canonical_reason()
+                    .unwrap_or("Upstream service unavailable")
+                    .to_owned(),
+            ),
+            _ => ExchangeError::UpstreamError(format!(
+                "HTTP {} ({})",
+                status.as_u16(),
+                status.canonical_reason().unwrap_or("Unexpected upstream response")
+            )),
         }
     }
 }
@@ -1416,8 +1460,22 @@ fn opt_positive_decimal(val: Option<&Value>, field: &str) -> Result<Option<Decim
     }
 }
 
-fn truncate_body(body: &str) -> String {
-    body.chars().take(256).collect()
+fn parse_tran_id(val: Option<&Value>) -> Result<Option<String>, ExchangeError> {
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_owned()))
+            }
+        }
+        Some(Value::Number(n)) => Ok(Some(n.to_string())),
+        Some(_) => Err(ExchangeError::UpstreamError(
+            "Invalid `tranId` type in income record".to_owned(),
+        )),
+    }
 }
 
 fn default_both() -> String {
@@ -1635,6 +1693,27 @@ mod tests {
             let body = format!(r#"{{"code": {code}, "msg": "err"}}"#);
             assert_eq!(BinanceErrorMapper::map(status, hdrs, &body), expected, "code={code}");
         }
+
+        let html_502 = "<html><body>502 Bad Gateway from https://internal.binance.local:8443</body></html>";
+        let mapped_502 = BinanceErrorMapper::map(StatusCode::BAD_GATEWAY, &headers, html_502);
+        assert_eq!(
+            mapped_502,
+            ExchangeError::UpstreamUnavailable(502, "Bad Gateway".to_owned())
+        );
+
+        let raw_400 = "Bad request X-MBX-APIKEY=secret123 https://fapi.binance.com/secret";
+        let mapped_400 = BinanceErrorMapper::map(StatusCode::BAD_REQUEST, &headers, raw_400);
+        assert_eq!(
+            mapped_400,
+            ExchangeError::UpstreamError("HTTP 400 (Bad Request)".to_owned())
+        );
+
+        let json_with_url = r#"{"code": -1099, "msg": "Failed at https://internal.node/v1 api_key=abc123"}"#;
+        let mapped_json = BinanceErrorMapper::map(StatusCode::BAD_REQUEST, &headers, json_with_url);
+        let text = mapped_json.to_string();
+        assert!(text.contains("[code -1099]"));
+        assert!(!text.contains("internal.node"));
+        assert!(!text.contains("abc123"));
     }
 
     #[test]

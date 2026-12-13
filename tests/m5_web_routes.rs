@@ -7,7 +7,7 @@ use app::models::{
     TradeTarget, User, UserTradingProfile,
 };
 use app::services::crypto_vault::{CryptoVault, SecretString};
-use app::services::{redis_risk, ws_publisher};
+use app::services::{redis_ns, redis_risk, ws_publisher};
 use laravel::db;
 use laravel::numeric::Decimal as DbDecimal;
 use laravel::redis;
@@ -261,9 +261,9 @@ async fn dashboard_shares_active_trades_risk_statuses_and_worker_health_without_
     let (_, closed_trade) =
         create_signal_and_trade(&user, &account, &instrument, "CLOSED", "65000.0", "63000.0").await?;
 
-    let _ = redis::del("worker:heartbeat").await;
-    let _ = redis::del("worker:heartbeat:autopilot").await;
-    let _ = redis::del("stream:mark_price:last").await;
+    let _ = redis::del(redis_ns::key("worker:heartbeat")).await;
+    let _ = redis::del(redis_ns::key("worker:heartbeat:autopilot")).await;
+    let _ = redis::del(redis_ns::key("stream:mark_price:last")).await;
 
     let offline_res = app.get("/dashboard").acting_as(&user).await;
     let offline_page = offline_res.assert_status(200).assert_inertia();
@@ -286,12 +286,17 @@ async fn dashboard_shares_active_trades_risk_statuses_and_worker_health_without_
 
     let now_secs = laravel::now().timestamp().as_second();
     redis::set_ex(
-        "worker:heartbeat",
+        redis_ns::key("worker:heartbeat"),
         json!({ "timestamp": now_secs }).to_string(),
         60.seconds(),
     )
     .await?;
-    redis::set_ex("stream:mark_price:last", now_secs.to_string(), 60.seconds()).await?;
+    redis::set_ex(
+        redis_ns::key("stream:mark_price:last"),
+        now_secs.to_string(),
+        60.seconds(),
+    )
+    .await?;
 
     let online_res = app.get("/dashboard").acting_as(&user).await;
     let online_page = online_res.assert_status(200).assert_inertia();
@@ -303,9 +308,9 @@ async fn dashboard_shares_active_trades_risk_statuses_and_worker_health_without_
             v.as_i64().is_some_and(|age| age <= 60)
         });
 
-    let _ = redis::del("worker:heartbeat").await;
-    let _ = redis::del("worker:heartbeat:autopilot").await;
-    let _ = redis::del("stream:mark_price:last").await;
+    let _ = redis::del(redis_ns::key("worker:heartbeat")).await;
+    let _ = redis::del(redis_ns::key("worker:heartbeat:autopilot")).await;
+    let _ = redis::del(redis_ns::key("stream:mark_price:last")).await;
 
     Ok(())
 }

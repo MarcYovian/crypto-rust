@@ -2,10 +2,10 @@
 
 - **Document Version:** 1.0.0
 - **Status:** Operational Runbook (M5 Execution: `WBS-5.6` .. `WBS-5.8`)
-- **Target Repository:** `/home/yann/apps/repos/crypto-rust`
-- **Legacy Baseline:** `/home/yann/apps/repos/crypto-bot-v2`
-- **Aligned References:** [WBS_AND_ROADMAP.md](./WBS_AND_ROADMAP.md) | [RISK_REGISTER.md](./RISK_REGISTER.md) | [PRD.md](./PRD.md) | [ARCHITECTURE.md](./ARCHITECTURE.md) | [DATA_AND_API_SPEC.md](./DATA_AND_API_SPEC.md) | [Dockerfile](../Dockerfile) | [docker-compose.yml](../docker-compose.yml)
-- **Last Updated:** 2026-12-11
+- **Target Repository:** `crypto-rust`
+- **Legacy Baseline:** `crypto-bot-v2`
+- **Aligned References:** [WBS_AND_ROADMAP.md](../specs/WBS_AND_ROADMAP.md) | [RISK_REGISTER.md](../specs/RISK_REGISTER.md) | [PRD.md](../specs/PRD.md) | [ARCHITECTURE.md](../ARCHITECTURE.md) | [schema.sql](../contracts/schema.sql) | [Dockerfile](../../Dockerfile) | [docker-compose.yml](../../docker-compose.yml)
+- **Last Updated:** 2026-12-12
 
 ---
 
@@ -27,7 +27,7 @@ flowchart LR
 
 ### Pre-Entry Gate (Must Pass Before Starting WBS-5.6)
 - `[ ]` `WBS-5.1` through `WBS-5.5` (including Playwright E2E and WCAG 2.2 AA audit) are complete.
-- `[ ]` Global Engineering Gate in [WBS_AND_ROADMAP.md](./WBS_AND_ROADMAP.md) passes inside Docker:
+- `[ ]` Global Engineering Gate in [WBS_AND_ROADMAP.md](../specs/WBS_AND_ROADMAP.md) passes inside Docker:
   - `docker compose exec app cargo fmt --check` (`0` diffs)
   - `docker compose exec app cargo clippy --all-targets -- -D warnings` (`0` warnings)
   - `docker compose exec app cargo test` (`100%` pass)
@@ -43,17 +43,17 @@ Validate continuous 48-hour stability across the full 7-container Docker stack a
 - Mitigates: `RSK-EX-01` (split regular/algo reconciliation), `RSK-EX-02` (`dualSidePosition` CM-UM awareness), `RSK-EX-03` (`-2021` immediate trigger), `RSK-EX-04` (`-1021` retry timestamp), `RSK-EX-05` (rate limits), `RSK-FN-01`..`RSK-FN-05` (fail-closed SL, locks, stream resilience).
 
 ### 2.2 Full Docker Stack & Testnet Configuration
-All 7 services defined in [docker-compose.yml](../docker-compose.yml) MUST run continuously for >= 48 hours:
+All 7 services defined in [docker-compose.yml](../../docker-compose.yml) (`target: prod`, invoking `/app/crypto-rust`) MUST run continuously for >= 48 hours:
 
 | Service | Container Name | Runtime Command | Operational Role in Soak |
 | :--- | :--- | :--- | :--- |
 | `postgres` | `crypto_rust_postgres` | `timescale/timescaledb:latest-pg17` | Primary ACID store + TimescaleDB hypertable & CAGGs |
 | `redis` | `crypto_rust_redis` | `redis:7-alpine --appendonly yes` | Locks (`SET NX EX`), `ticker:*`, rolling loss sets, heartbeats |
-| `app` | `crypto_rust_app` | `cargo run -- serve --host 0.0.0.0 --port 8000` | Web UI, `/ws` Hub, REST API, webhooks, `/api/v1/internal/stream-events` |
-| `market_worker` | `crypto_rust_market_worker` | `cargo run -- market:ingest` | Binance WS `@kline_1m`, `!ticker@arr`, `!markPrice@arr@1s`, Redis `ticker:*` |
-| `queue` | `crypto_rust_queue` | `cargo run -- queue:work` | `ProcessTelegramUpdate` and async notification jobs |
-| `autopilot` | `crypto_rust_autopilot` | `cargo run -- autopilot:run` | 5 Tokio tasks: mark-price scan, 5s entry poll, 60s reconcile, janitor, user stream |
-| `scheduler` | `crypto_rust_scheduler` | `cargo run -- schedule:work` | Hourly `market:sync-funding` & 5m `market:sync-open-interest` |
+| `app` | `crypto_rust_app` | `/app/crypto-rust serve --host 0.0.0.0 --port 8000` | Web UI, `/ws` Hub, REST API, webhooks, `/api/v1/internal/stream-events` |
+| `market_worker` | `crypto_rust_market_worker` | `/app/crypto-rust market:ingest` | Binance WS `@kline_1m`, `!ticker@arr`, `!markPrice@arr@1s`, Redis `ticker:*` |
+| `queue` | `crypto_rust_queue` | `/app/crypto-rust queue:work` | `ProcessTelegramUpdate` and async notification jobs |
+| `autopilot` | `crypto_rust_autopilot` | `/app/crypto-rust autopilot:run` | 5 Tokio tasks: mark-price scan, 5s entry poll, 60s reconcile, janitor, user stream |
+| `scheduler` | `crypto_rust_scheduler` | `/app/crypto-rust schedule:work` | Hourly `market:sync-funding` & 5m `market:sync-open-interest` |
 
 #### Environment Setup (`.env` for Soak Test)
 Verify the following keys before booting the soak stack:
@@ -253,7 +253,7 @@ Because `crypto-bot-v2` (PostgreSQL 16) stored combined GCM auth tags without pe
 ## 4. WBS-5.8: Production Cutover & 24-Hour Post-Cutover Monitoring
 
 ### 4.1 Pre-Cutover Go / No-Go Checklist (Mandatory Sign-Off)
-Aligned with [RISK_REGISTER.md Section 8](./RISK_REGISTER.md#8-pre-cutover-go--no-go-checklist-crypto-bot-v2---crypto-rust). Production cutover is **FORBIDDEN** until every box is `[x]`:
+Aligned with [RISK_REGISTER.md Section 8](../specs/RISK_REGISTER.md#8-pre-cutover-go--no-go-checklist-crypto-bot-v2---crypto-rust). Production cutover is **FORBIDDEN** until every box is `[x]`:
 
 - `[ ]` **Zero OpenAPI 3.0.2 Gaps:** Contract test suite (`WBS-2.8`) passes `100%` (`/fapi/v3/*`, `accountConfig`, `x-www-form-urlencoded`, per-retry HMAC, unsigned `listenKey`, parallel `openOrders` + `openAlgoOrders`, signed `leverageBracket`, `-2021`/`-4067`/`-4068`/`-5047`).
 - `[ ]` **Fault-Injection & Financial Safety Verified:** `MockConnector` suite (`WBS-3.8`) verifies `0` naked positions when Algo SL fails, `0` duplicate orders under concurrent approvals, and `0` `f64` in financial paths.
@@ -261,17 +261,30 @@ Aligned with [RISK_REGISTER.md Section 8](./RISK_REGISTER.md#8-pre-cutover-go--n
 - `[ ]` **48-Hour Testnet Soak Test Passed (`WBS-5.6`):** `>= 20` full trade cycles, `0` naked positions, `0` false reconcile SL, `0` `-1021`, `listenKey` keep-alive stable `> 48h`.
 - `[ ]` **Shadow Run & Vault v2 Ready (`WBS-5.7`):** Parity `< 1%` unexplained mismatch vs `crypto-bot-v2`; target tenants re-onboarded with `encryption_version = 2` and `can_withdraw = false`.
 - `[ ]` **`prod` Multi-Stage Image Verified:** `docker build --target prod` (`debian:trixie-slim`, non-root `appuser` UID 1000) builds cleanly and boots `serve`, `market:ingest`, `queue:work`, `autopilot:run`, `schedule:work`.
+- `[ ]` **Production `.env` Hardening Applied:** `APP_ENV=production`, `APP_DEBUG=false`, `SESSION_SECURE_COOKIE=true`, `EXCHANGE_CONNECTOR_DRIVER=binance`, and non-empty `VAULT_MASTER_KEY` verified (startup guard rejects `mock` driver or empty `VAULT_MASTER_KEY` when `APP_ENV=production`).
 - `[ ]` **Backups & Rollback Script Staged:** `crypto-bot-v2` PG 16 backup and `crypto-rust` PG 17 snapshot verified; rollback `setWebhook` command and Cloudflare Tunnel target ready (`< 2 min` RTO).
 - `[ ]` **Maintenance Window Confirmed:** Low-volatility window (weekend / early Asia session) confirmed with operators on standby.
 
 ### 4.2 Building & Deploying `Dockerfile --target prod` (`debian:trixie-slim`, `appuser`)
 
-#### 1. Dockerfile Stage Contract ([Dockerfile](../Dockerfile))
+#### 1. Dockerfile Stage Contract ([Dockerfile](../../Dockerfile))
 - `builder` stage installs JS dependencies (`npm ci`), builds Vite Plus + Inertia v3 assets (`npm run build`), and compiles release binary (`cargo build --release` -> `/app/target/release/crypto-rust`).
-- `prod` stage uses `debian:trixie-slim` (matching `rust:latest` Debian 13 trixie `glibc`), installs only `ca-certificates`, `curl`, `libpq5`, `libssl3t64`, creates non-root `appuser` (UID `1000`), sets `USER appuser`, copies `/app/crypto-rust`, `/app/public`, and `/app/resources`, and runs `/app/crypto-rust serve --host 0.0.0.0 --port 8000`.
+- `prod` stage uses `debian:trixie-slim` (matching `rust:1.100-trixie` Debian 13 trixie `glibc`), installs only `ca-certificates`, `curl`, `libpq5`, `libssl3t64`, creates non-root `appuser` (UID `1000`), sets `USER appuser`, copies `/app/crypto-rust`, `/app/public`, and `/app/resources`, and runs `/app/crypto-rust serve --host 0.0.0.0 --port 8000`.
+
+#### 1b. Production Environment Hardening (`.env`)
+Verify these mandatory production flags before starting `prod` containers:
+```dotenv
+APP_ENV=production
+APP_DEBUG=false
+APP_URL=https://<prod-domain>
+SESSION_SECURE_COOKIE=true
+EXCHANGE_CONNECTOR_DRIVER=binance
+VAULT_MASTER_KEY=<unique 32+ byte production vault key>
+```
+Startup validation in `src/app.rs` aborts boot if `APP_ENV=production` is paired with `EXCHANGE_CONNECTOR_DRIVER=mock` or a missing/empty `VAULT_MASTER_KEY`.
 
 #### 2. Production Compose Configuration Note
-Because [docker-compose.yml](../docker-compose.yml) defines `target: dev` and `command: ["cargo", "run", "--", "..."]` (whereas the `prod` image contains only `/app/crypto-rust` without `cargo` or source trees), deploy using a production override file (e.g., `docker-compose.prod.yml`) that switches `build.target: prod`, removes source bind-mount `.:/app`, and invokes the compiled binary directly:
+[docker-compose.yml](../../docker-compose.yml) is already production-first (`image: crypto-rust:prod`, `build.target: prod`, no source bind-mount) and invokes `/app/crypto-rust` directly across all 5 app/worker services (while `docker-compose.dev.yml` is the local dev override):
 - `app`: `["/app/crypto-rust", "serve", "--host", "0.0.0.0", "--port", "8000"]`
 - `market_worker`: `["/app/crypto-rust", "market:ingest"]`
 - `queue`: `["/app/crypto-rust", "queue:work"]`
@@ -281,20 +294,20 @@ Because [docker-compose.yml](../docker-compose.yml) defines `target: dev` and `c
 #### 3. Build & Staged Boot Sequence (Keep `autopilot` Stopped Until Drain Completes)
 ```bash
 # Step 1: Build the production multi-stage image
-docker compose -f docker-compose.yml -f docker-compose.prod.yml build
+docker compose build
 
 # Step 2: Verify non-root runtime user (must output uid=1000(appuser)) and binary presence
-docker compose -f docker-compose.yml -f docker-compose.prod.yml run --rm --no-deps app id
-docker compose -f docker-compose.yml -f docker-compose.prod.yml run --rm --no-deps app ls -la /app/crypto-rust /app/public /app/resources
+docker compose run --rm --no-deps app id
+docker compose run --rm --no-deps app ls -la /app/crypto-rust /app/public /app/resources
 
 # Step 3: Start Postgres & Redis, run migrations & instrument sync
-docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d postgres redis
-docker compose -f docker-compose.yml -f docker-compose.prod.yml run --rm app /app/crypto-rust migrate
-docker compose -f docker-compose.yml -f docker-compose.prod.yml run --rm app /app/crypto-rust instruments:sync-binance-usdm
-docker compose -f docker-compose.yml -f docker-compose.prod.yml run --rm app /app/crypto-rust candles:backfill --days 30
+docker compose up -d postgres redis
+docker compose run --rm app /app/crypto-rust migrate
+docker compose run --rm app /app/crypto-rust instruments:sync-binance-usdm
+docker compose run --rm app /app/crypto-rust candles:backfill --days 30
 
 # Step 4: Start app, market_worker, queue, and scheduler (HOLD autopilot until v2 drain completes)
-docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d app market_worker queue scheduler
+docker compose up -d app market_worker queue scheduler
 
 # Step 5: Verify health probes
 curl -fsS http://127.0.0.1:8095/up
@@ -313,7 +326,7 @@ curl -fsS http://127.0.0.1:8095/api/v1/health/ready
    - Confirm `positionAmt == 0` and open order count == `0`. Any residual dust or long-duration swing position is manually closed by the trader prior to cutover.
 3. **`T - 15m` (Full Stop & Archive of `crypto-bot-v2`):**
    - Take final `pg_dump` backup of `crypto-bot-v2` PostgreSQL 16.
-   - Stop all `crypto-bot-v2` containers (`docker compose down` in `/home/yann/apps/repos/crypto-bot-v2`) so `restart: unless-stopped` cannot resurrect v2 workers on reboot.
+   - Stop all `crypto-bot-v2` containers (`docker compose down` in `<legacy-crypto-bot-v2-dir>`) so `restart: unless-stopped` cannot resurrect v2 workers on reboot.
    - Verify zero `crypto-bot-v2` processes remain running (`docker ps | grep crypto-bot-v2` returns empty).
 
 #### Contingency Procedure: Controlled Handoff (Only If Open Position Cannot Drain)
@@ -322,7 +335,7 @@ curl -fsS http://127.0.0.1:8095/api/v1/health/ready
 3. Import active position record (`trades` + `orders` with `order_category`, `exchange_order_id`/`exchange_algo_id`, and `trade_targets`) into `crypto-rust` PostgreSQL 17, OR keep position isolated from `crypto-rust` until closed manually.
 4. Run one-shot reconciliation verification before starting the daemon:
    ```bash
-   docker compose -f docker-compose.yml -f docker-compose.prod.yml exec app /app/crypto-rust autopilot:reconcile
+   docker compose exec app /app/crypto-rust autopilot:reconcile
    ```
    Confirm `0` duplicate orders and protective SL recognized before proceeding.
 
@@ -339,8 +352,8 @@ Execute only after Section 4.3 confirms `crypto-bot-v2` is completely stopped:
    ```
 2. **Start `autopilot` Container (`autopilot:run`):**
    ```bash
-   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d autopilot
-   docker compose -f docker-compose.yml -f docker-compose.prod.yml ps
+   docker compose up -d autopilot
+   docker compose ps
    ```
 3. **Switch Telegram Webhook (`drop_pending_updates=false`):**
    ```bash
@@ -388,12 +401,12 @@ Monitor actively at `T+15m` (hypercare), `T+1h`, `T+4h`, `T+12h`, and `T+24h`.
 #### Safe Rollback Execution Sequence (Respecting Single-Writer Rule `RSK-MG-02`)
 1. **Step 1 - Stop `crypto-rust` Execution & Queue Workers Immediately (~15s):**
    ```bash
-   docker compose -f docker-compose.yml -f docker-compose.prod.yml stop autopilot queue scheduler
+   docker compose stop autopilot queue scheduler
    ```
    *(Never start `crypto-bot-v2` while `crypto_rust_autopilot` is running.)*
 2. **Step 2 - Account Safety & Open Position Check (~45s):**
    ```bash
-   docker compose -f docker-compose.yml -f docker-compose.prod.yml exec postgres \
+   docker compose exec postgres \
      psql -U postgres -d crypto_rust -c \
      "SELECT id, exchange_account_id, status, side, remaining_qty, current_stop_loss FROM trades WHERE status IN ('EXECUTING', 'WAITING_ENTRY', 'OPEN', 'PARTIALLY_CLOSED');"
    ```
@@ -401,7 +414,7 @@ Monitor actively at `T+15m` (hypercare), `T+1h`, `T+4h`, `T+12h`, and `T+24h`.
 3. **Step 3 - Restore `crypto-bot-v2` & Revert Telegram Webhook (~45s):**
    ```bash
    # Bring up legacy crypto-bot-v2 stack
-   docker compose -f /home/yann/apps/repos/crypto-bot-v2/docker-compose.yml up -d
+   docker compose -f <legacy-crypto-bot-v2-dir>/docker-compose.yml up -d
 
    # Wait for v2 health check, then revert Telegram webhook with drop_pending_updates=false
    curl -fsS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/setWebhook" \
@@ -417,6 +430,6 @@ Monitor actively at `T+15m` (hypercare), `T+1h`, `T+4h`, `T+12h`, and `T+24h`.
 4. **Step 4 - Freeze Evidence & Run Blameless Postmortem:**
    - Stop remaining `crypto-rust` `app` & `market_worker` containers only after exporting diagnostic logs and audit events:
      ```bash
-     docker compose -f docker-compose.yml -f docker-compose.prod.yml logs --since 2h > /tmp/crypto-rust-rollback-$(date +%Y%m%d-%H%M%S).log
+     docker compose logs --since 2h > /tmp/crypto-rust-rollback-$(date +%Y%m%d-%H%M%S).log
      ```
    - Preserve PostgreSQL 17 and Redis AOF state for root-cause inspection, open a blameless postmortem, and block re-cutover until the defect is reproduced in `tests/` and re-verified against `WBS-5.6`.

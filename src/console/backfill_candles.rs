@@ -145,7 +145,7 @@ async fn load_min_candle_time(instrument_id: i32) -> laravel::Result<Option<Time
         return Ok(None);
     };
 
-    row.try_get::<Option<Timestamp>>("min_time").map_err(Into::into)
+    row.try_get::<Option<Timestamp>>("min_time")
 }
 
 async fn backfill_instrument(

@@ -1,5 +1,5 @@
 use app::models::{Exchange, ExchangeAccount, ExchangeAccountPolicy, ExchangeCredentialSecret, User};
-use app::services::crypto_vault::{CryptoVault, EncryptedCredentials};
+use app::services::crypto_vault::{CryptoVault, EncryptedCredentials, VaultError};
 use laravel::auth::Access;
 use laravel::testing::prelude::*;
 
@@ -579,6 +579,159 @@ async fn requires_passphrase_is_enforced_and_exchange_account_factory_works(app:
     assert!(factory_account.is_testnet);
     assert!(factory_account.is_default);
     assert!(!factory_account.can_withdraw);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn credential_creation_rate_limits_repeated_attempts_with_429(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+
+    for _ in 0..5 {
+        app.post("/api/v1/users/credentials")
+            .acting_as(&user)
+            .json(json!({
+                "exchange_code": "UNKNOWN_EXCHANGE",
+                "label": "Throttle Probe",
+                "api_key": "valid_key_123456",
+                "api_secret": "secret-123456",
+            }))
+            .await
+            .assert_status(400);
+    }
+
+    app.post("/api/v1/users/credentials")
+        .acting_as(&user)
+        .json(json!({
+            "exchange_code": "MOCK",
+            "label": "Blocked 6th",
+            "api_key": "valid_key_123456",
+            "api_secret": "secret-123456",
+        }))
+        .await
+        .assert_status(429);
+
+    for _ in 0..5 {
+        app.post("/credentials")
+            .acting_as(&user)
+            .from("/credentials")
+            .form(json!({
+                "exchange_code": "UNKNOWN_EXCHANGE",
+                "label": "Web Throttle Probe",
+                "api_key": "valid_key_123456",
+                "api_secret": "secret-123456",
+            }))
+            .await
+            .assert_status(302);
+    }
+
+    app.post("/credentials")
+        .acting_as(&user)
+        .header("accept", "application/json")
+        .form(json!({
+            "exchange_code": "MOCK",
+            "label": "Blocked Web 6th",
+            "api_key": "valid_key_123456",
+            "api_secret": "secret-123456",
+        }))
+        .await
+        .assert_status(429);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn crypto_vault_fails_closed_when_master_key_missing_or_iterations_too_low() -> laravel::Result<()> {
+    let missing_key_app = app::testing::configure()
+        .with_envs([
+            ("VAULT_MASTER_KEY", ""),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+        ])
+        .create();
+
+    let missing_res = missing_key_app.scope(async || CryptoVault::from_env()).await;
+    assert!(
+        matches!(missing_res, Err(VaultError::MissingMasterKey)),
+        "CryptoVault::from_env must fail closed without APP_KEY or test fallback, got: {missing_res:?}"
+    );
+
+    let low_iter_app = app::testing::configure()
+        .with_env("VAULT_PBKDF2_ITERATIONS", "10000")
+        .create();
+
+    let iter_res = low_iter_app.scope(async || CryptoVault::from_env()).await;
+    assert!(
+        matches!(iter_res, Err(VaultError::InvalidIterations)),
+        "CryptoVault::from_env must reject iterations below DEFAULT_PBKDF2_ITERATIONS outside #[cfg(test)], got: {iter_res:?}"
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn web_credentials_enforce_cross_user_404_without_mutating_target(app: Application) -> laravel::Result<()> {
+    let owner = User::factory().create().await?;
+    let intruder = User::factory().create().await?;
+
+    let first_res = app
+        .post("/api/v1/users/credentials")
+        .acting_as(&owner)
+        .json(json!({
+            "exchange_code": "MOCK",
+            "label": "Owner Default Key",
+            "is_testnet": true,
+            "is_default": true,
+            "api_key": "mockOwnerFirstKey12345",
+            "api_secret": "mockOwnerFirstSecret12345",
+        }))
+        .await;
+    first_res.assert_status(201);
+    let first_id: laravel::str::Uuid = first_res.json()["data"]["exchange_account"]["id"]
+        .as_str()
+        .expect("first account id")
+        .parse()
+        .expect("valid uuid");
+
+    let second_res = app
+        .post("/api/v1/users/credentials")
+        .acting_as(&owner)
+        .json(json!({
+            "exchange_code": "MOCK",
+            "label": "Owner Secondary Key",
+            "is_testnet": true,
+            "is_default": false,
+            "api_key": "mockOwnerSecondKey12345",
+            "api_secret": "mockOwnerSecondSecret12345",
+        }))
+        .await;
+    second_res.assert_status(201);
+    let second_id: laravel::str::Uuid = second_res.json()["data"]["exchange_account"]["id"]
+        .as_str()
+        .expect("second account id")
+        .parse()
+        .expect("valid uuid");
+
+    app.post(format!("/credentials/{second_id}/default"))
+        .acting_as(&intruder)
+        .from("/credentials")
+        .await
+        .assert_status(404);
+
+    app.delete(format!("/credentials/{first_id}"))
+        .acting_as(&intruder)
+        .from("/credentials")
+        .await
+        .assert_status(404);
+
+    let first_after = ExchangeAccount::find_or_fail(first_id).await?;
+    let second_after = ExchangeAccount::find_or_fail(second_id).await?;
+    assert!(first_after.is_default, "owner default account must remain default");
+    assert!(
+        !second_after.is_default,
+        "owner secondary account must stay non-default"
+    );
+    assert!(ExchangeCredentialSecret::find(first_id).await?.is_some());
+    assert!(ExchangeCredentialSecret::find(second_id).await?.is_some());
 
     Ok(())
 }

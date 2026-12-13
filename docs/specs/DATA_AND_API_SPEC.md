@@ -1,10 +1,12 @@
 # Data Model & API Contract Specification - `crypto-rust`
 
-- **Versi Dokumen:** 2.2.0
+> **Canonical Machine Contracts:** For exact, implementation-verified PostgreSQL/TimescaleDB DDL and REST `/api/v1/*` schemas, consult [../contracts/schema.sql](../contracts/schema.sql) and [../contracts/openapi.yaml](../contracts/openapi.yaml). This spec preserves detailed ERD rationale, Redis keyspace notes, and Telegram UX flows.
+
+- **Versi Dokumen:** 2.3.0
 - **Arsitektur Skema:** Option A - Pragmatic 3NF + TimescaleDB Hypertable & Continuous Aggregates
 - **Database Engine:** PostgreSQL 17 + TimescaleDB (`timescale/timescaledb:latest-pg17`) + Redis 7 (`redis:7-alpine`)
-- **Backend Framework:** `laravel-rust 0.1.5` (SQLx forward-only migrations, `#[model]`, `#[policy]`, `Valid<T>`, Inertia v3)
-- **Terakhir Diperbarui:** 2026-12-08
+- **Backend Framework:** `laravel-rust 0.1` (SQLx forward-only migrations, `#[model]`, `#[policy]`, `Valid<T>`, Inertia v3)
+- **Terakhir Diperbarui:** 2026-12-12
 
 ---
 
@@ -1133,6 +1135,7 @@ Tabel dan continuous aggregates di bawah ini sudah aktif di migrasi untuk mengge
 | `candle_fetch:{id}:{tf}:{bucket}` | String (UUID token) | `15s` | Single-flight lock untuk deduplikasi on-demand hydration REST `/fapi/v1/klines` antar request paralel. |
 | `binance:fapi:weight_cooldown:{hash}` | String `"1"` | `60s` | Guard cooldown saat `x-mbx-used-weight-1m >= 1800` agar fetch on-demand tidak terkena rate-limit Binance. |
 | `instruments:binance_usdm:synced` / `:miss_sync` / `:sync_lock` | String / Lock | `24h` / `5m` / `15s` | Penanda lazy auto-sync `exchangeInfo`, cooldown pencarian kosong, dan single-flight lock sinkronisasi instrumen. |
+| `exchange_balance:{user_id}:{account_id}:{period}` | String (JSON `ExchangeBalanceDataDto`) | `15s` | Cache snapshot saldo USDT, unrealized PnL, gross/net realized PnL, dan posisi aktif untuk `GET /api/v1/exchanges/balance` (di-bypass saat `refresh=true`, fail-open bila Redis tidak tersedia). |
 
 ### 4.2 Keyspace Blueprint M2-M4 (`[TODO]`)
 
@@ -1145,7 +1148,7 @@ Tabel dan continuous aggregates di bawah ini sudah aktif di migrasi untuk mengge
 | `autopilot:trigger:{trade_id}:{trigger_key}` | String `"1"` | `10s` | Deduplikasi trigger mark-price crossing antar worker (contoh: `TP_1`, `TP_2`, `SL_FALLBACK`). |
 | `onboarding:key:{user_id}` | String (AES-GCM blob) | `180s` | Penyimpanan sementara API key saat onboarding Telegram 2 langkah sebelum disimpan ke `exchange_accounts` + `exchange_credential_secrets`. |
 | `card:{trade_id}` | String (JSON `chat_id,msg_id`) | `900s` | Referensi pesan kartu Telegram untuk `editMessageText` in-place. |
-| `stream:mark_price:last` / `:status` | String | `60s-120s` | Heartbeat & status stream publik untuk probe `/api/v1/health`. |
+| `stream:mark_price:last` / `:status` | String | `60s-120s` | Heartbeat & status stream publik untuk probe `/api/v1/health/ready` & `/dashboard`. |
 | `worker:heartbeat` | String | `30s` | Liveness daemon autopilot. |
 | `worker:listen_keys` | Hash (field `{exchange_account_id}`) | `3000s` | Tracking `listenKey` aktif per exchange account. |
 
@@ -1185,16 +1188,17 @@ Setiap request HTTP diberi `trace_id` UUIDv4 (dari header `X-Request-Id`/`X-Trac
 | Kategori | Method & Path | Auth | Ringkasan Kontrak & Status |
 | :--- | :--- | :--- | :--- |
 | **Health** `[DONE]` | `GET /up` | Public | Probe bawaan Laravel Rust (`src/app.rs`). |
-| `[DONE]` | `GET /api/v1/health`, `/health/live`, `/health/ready` | Public | Cek liveness & readiness (PostgreSQL 17/TimescaleDB, Redis 7). |
+| `[DONE]` | `GET /api/v1/health/live`, `/api/v1/health/ready` (plus `GET /up`, `GET /api/version`) | Public | Cek liveness & readiness (PostgreSQL 17/TimescaleDB, Redis 7). |
 | **Webhook** `[DONE]` | `POST /api/v1/webhooks/telegram` | `X-Telegram-Bot-Api-Secret-Token` | Validasi secret constant-time, replay guard Redis `update_id`, proses `/start <token>`, `/unlink`, dan notifikasi dasar. |
-| **Users & Vault** `[DONE]` | `GET /api/v1/users/me` | Session / Bearer | Mengembalikan `user`, `telegram_identity` (nullable), `trading_profile`, serta daftar `exchange_accounts` (`api_key_masked`, status circuit breaker). |
-| `[DONE]` | `PUT /api/v1/users/profile`, `PUT /api/v1/users/password` | Session / Bearer | Update nama/email profil user dan rotasi password akun web. |
-| `[DONE]` | `PUT /api/v1/users/settings` | Session / Bearer | Update `user_trading_profiles` (`risk_per_trade_pct`, `daily_loss_limit_pct`, `default_leverage`, `max_concurrent_trades`, `max_fomo_deviation_pct`, `default_tp_allocations`, `is_bot_paused`), memvalidasi `risk < daily_limit` dan `sum(default_tp_allocations) == 100`. |
-| `[DONE]` | `POST /api/v1/users/telegram/link-token`, `DELETE /api/v1/users/telegram` | Session / Bearer | Generate token linking `tg:link:{token}` (TTL 600s) atau putuskan tautan `user_telegram_identities`. |
-| `[DONE]` | `GET /api/v1/users/audit-logs` | Session / Bearer | Query paginasi view `audit_logs` milik user terautentikasi. |
-| `[DONE]` | `GET/POST /api/v1/users/credentials`, `POST .../credentials/{id}/default`, `DELETE .../credentials/{id}` | Session / Bearer | Daftar `exchange_accounts` + `api_key_masked`, verifikasi `ExchangeConnector` (`MockConnector` sementara untuk testnet/mock), simpan AES-256-GCM per-field IV, set default account, dan key shredding saat delete. |
-| **Risk** `[DONE]` | `GET /api/v1/risk/status` | Session / Bearer | Status risiko & rolling 24h loss per `exchange_account_id` aktif dari `daily_risk_ledgers` + Redis `user_losses:{exchange_account_id}`. |
-| `[DONE]` | `POST /api/v1/risk/reset-circuit-breaker` | Session / Bearer | Reset manual breaker per akun (`exchange_account_id`, `confirm`, `reason`), bersihkan `cb_lock:{exchange_account_id}`, pulihkan `NORMAL`. |
+| **Users & Vault** `[DONE]` | `GET /api/v1/users/me` | Session + CSRF | Mengembalikan `user`, `telegram_identity` (nullable), `trading_profile`, serta daftar `exchange_accounts` (`api_key_masked`, status circuit breaker). |
+| `[DONE]` | `PUT /api/v1/users/profile`, `PUT /api/v1/users/password` | Session + CSRF | Update nama/email profil user dan rotasi password akun web. |
+| `[DONE]` | `PUT /api/v1/users/settings` | Session + CSRF | Update `user_trading_profiles` (`risk_per_trade_pct`, `daily_loss_limit_pct`, `default_leverage`, `max_concurrent_trades`, `max_fomo_deviation_pct`, `default_tp_allocations`, `is_bot_paused`), memvalidasi `risk < daily_limit` dan `sum(default_tp_allocations) == 100`. |
+| `[DONE]` | `POST /api/v1/users/telegram/link-token`, `DELETE /api/v1/users/telegram` | Session + CSRF | Generate token linking `tg:link:{token}` (TTL 600s) atau putuskan tautan `user_telegram_identities`. |
+| `[DONE]` | `GET /api/v1/users/audit-logs` | Session + CSRF | Query paginasi view `audit_logs` milik user terautentikasi. |
+| `[DONE]` | `GET/POST /api/v1/users/credentials`, `POST .../credentials/{id}/default`, `DELETE .../credentials/{id}` | Session + CSRF | Daftar `exchange_accounts` + `api_key_masked`, verifikasi `ExchangeConnector` (`MockConnector` sementara untuk testnet/mock), simpan AES-256-GCM per-field IV, set default account, dan key shredding saat delete. |
+| **Exchange Balance** `[DONE]` | `GET /api/v1/exchanges/balance` | Session + CSRF (Throttle `30/min`) | Live saldo USDT (`wallet_balance`, `available_balance`, `total_margin_balance`), `unrealized_pnl`, `realized_pnl` (**Gross** tanpa fee & **Net** termasuk `COMMISSION` + `FUNDING_FEE` untuk `?period=24h\|7d\|30d`), serta daftar `positions` aktif dari akun default/terpilih (`?exchange_account_id=`, `?refresh=true`). Cache Redis `15s`. |
+| **Risk** `[DONE]` | `GET /api/v1/risk/status` | Session + CSRF | Status risiko & rolling 24h loss per `exchange_account_id` aktif dari `daily_risk_ledgers` + Redis `user_losses:{exchange_account_id}`. |
+| `[DONE]` | `POST /api/v1/risk/reset-circuit-breaker` | Session + CSRF | Reset manual breaker per akun (`exchange_account_id`, `confirm`, `reason`), bersihkan `cb_lock:{exchange_account_id}`, pulihkan `NORMAL`. |
 | **Chart & Market Stream** `[DONE]` | `GET /api/v1/instruments` | Session | Daftar instrumen `instruments` (`?q=` pencarian ticker/nama case-insensitive; `?all=true` menyertakan non-streaming dan memicu lazy auto-sync Binance `exchangeInfo` via single-flight lock jika belum tersinkron). |
 | `[DONE]` | `GET /api/v1/instruments/{id}/stats` | Session | Ringkasan statistik simbol termasuk ticker 24h Redis, mark price, funding rate, dan 52-week high/low (`stats52w:{SYMBOL}`). |
 | `[DONE]` | `GET /api/v1/candles` | Session | Query historis OHLCV (`?instrument_id=&tf=&to=&limit=1..=1000`, default `500`) dengan on-demand Binance REST hydration saat data DB kurang (`1m` ke TimescaleDB, `>= 1h` fast-path cache), auto-flip `is_streaming = TRUE` + `market:stream:subscribe`, dan merge `live:{SYMBOL}:{tf}`. |
@@ -1202,9 +1206,9 @@ Setiap request HTTP diberi `trace_id` UUIDv4 (dari header `X-Request-Id`/`X-Trac
 | `[DONE]` | `GET/POST /api/v1/watchlists`, `PUT/DELETE /api/v1/watchlists/{id}`, `POST/DELETE /api/v1/watchlists/{id}/items...` | Session | CRUD multi-watchlist warna dan manajemen item instrumen terurut (`sort_order`). |
 | `[DONE]` | `GET/POST /api/v1/drawings`, `PUT/DELETE /api/v1/drawings/{id}`, `DELETE /api/v1/drawings` | Session | CRUD drawing tools persisten (`tool_type`, `points` JSONB, `style` JSONB, `is_locked`, `is_visible`) serta bulk clear per `instrument_id`/`layout_id`. |
 | `[DONE]` | `GET/POST /api/v1/alerts`, `PUT/DELETE /api/v1/alerts/{id}` | Session | CRUD price alerts (`crossing_up`, `crossing_down`, `crossing`), memicu Pub/Sub `alerts:reload` untuk `PriceAlertEvaluator`. |
-| **Signals** `[DONE]` | `POST /api/v1/signals/parse`, `GET /api/v1/signals`, `GET /api/v1/signals/{id}` | Session / Bearer | Parse + resolusi `instrument_id` + evaluasi deviasi + riwayat sinyal (`signals`, `signal_targets`). |
-| **Trades** `[DONE]` | `GET /api/v1/trades`, `GET /api/v1/trades/{id}`, `POST .../approve`, `.../reject`, `.../emergency-close` | Session / Bearer | Approval lock, Anti-FOMO, dynamic sizing, entry + Algo SL, lifecycle FSM (`trades`, `orders`, `order_fills`). |
-| **Market Data Lanjutan** `[DONE]` | `GET /api/v1/market/{funding-rates,open-interest,issues}` | Session / Bearer | Snapshot & histori funding rate, open interest, dan `market_data_issues`. |
+| **Signals** `[DONE]` | `POST /api/v1/signals/parse`, `GET /api/v1/signals`, `GET /api/v1/signals/{id}` | Session + CSRF | Parse + resolusi `instrument_id` + evaluasi deviasi + riwayat sinyal (`signals`, `signal_targets`). |
+| **Trades** `[DONE]` | `GET /api/v1/trades`, `GET /api/v1/trades/{id}`, `POST .../approve`, `.../reject`, `.../emergency-close` | Session + CSRF | Approval lock, Anti-FOMO, dynamic sizing, entry + Algo SL, lifecycle FSM (`trades`, `orders`, `order_fills`). |
+| **Market Data Lanjutan** `[DONE]` | `GET /api/v1/market/{funding-rates,open-interest,issues}` | Session + CSRF | Snapshot & histori funding rate, open interest, dan `market_data_issues`. |
 | **Internal** `[DONE]` | `POST /api/v1/internal/stream-events` | `X-Internal-Token` | Ingress event dari Autopilot Daemon (`ORDER_TRADE_UPDATE`, `ALGO_UPDATE`) menuju Lifecycle FSM terkunci. |
 
 ### 5.3 Domain Error Codes Tambahan (Binance OpenAPI 3.0.2 & Multi-Provider)
@@ -1213,6 +1217,9 @@ Melengkapi katalog error standar (`BAD_REQUEST`, `SIGNAL_PARSE_FAILED`, `PRICE_H
 - `409 POSITION_MODE_CONFLICT`: Binance `-4067` / `-4068` (mode posisi/CM-UM bentrok dengan posisi atau open order aktif).
 - `422 IMMEDIATE_TRIGGER_WOULD_EXECUTE`: Binance `-2021` (trigger price SL/TP akan langsung terpicu seketika).
 - `422 EXCHANGE_ALGO_REJECTED`: Binance `-5047` atau penolakan spesifik endpoint `/fapi/v1/algoOrder`.
+- `404 EXCHANGE_ACCOUNT_NOT_FOUND`: `exchange_account_id` tidak ditemukan, tidak aktif (`is_active = FALSE`), atau bukan milik user terautentikasi.
+- `422 INVALID_PERIOD` / `INVALID_ACCOUNT_ID`: Parameter `period` (selain `24h`, `7d`, `30d`) atau UUID `exchange_account_id` tidak valid.
+- `429 EXCHANGE_RATE_LIMITED` / `502 EXCHANGE_UPSTREAM_ERROR`: Rate limit atau gangguan upstream bursa saat fetch live balance/income.
 
 ### 5.4 Canonical API DTO Snippets
 
@@ -1315,6 +1322,56 @@ Melengkapi katalog error standar (`BAD_REQUEST`, `SIGNAL_PARSE_FAILED`, `PRICE_H
   "circuit_breaker_status": "NORMAL",
   "circuit_breaker_until": null
 }
+
+// 5. ExchangeBalanceDataDto (GET /api/v1/exchanges/balance?period=24h)
+{
+  "account": {
+    "id": "a9b1c2d3-4e5f-6789-abcd-ef0123456789",
+    "exchange_code": "BINANCE_FUTURES",
+    "exchange_name": "Binance USD-M Futures",
+    "label": "Mainnet Primary",
+    "is_testnet": false,
+    "is_default": true
+  },
+  "period": "24h",
+  "currency": "USDT",
+  "wallet_balance": "10000.00",
+  "available_balance": "9500.00",
+  "total_margin_balance": "10125.50",
+  "total_initial_margin": "500.00",
+  "total_maint_margin": "25.00",
+  "unrealized_pnl": "125.50",
+  "realized_pnl": {
+    "gross_realized_pnl": "210.00",
+    "commission": "-12.40",
+    "funding_fee": "-3.10",
+    "net_realized_pnl": "194.50",
+    "trade_count": 6,
+    "truncated": false,
+    "non_usdt_fee_assets": []
+  },
+  "positions": [
+    {
+      "symbol": "BTCUSDT",
+      "position_side": "BOTH",
+      "side_label": "LONG",
+      "position_amt": "0.100",
+      "entry_price": "90000.00",
+      "mark_price": "91255.00",
+      "break_even_price": "90045.00",
+      "liquidation_price": "81000.00",
+      "unrealized_pnl": "125.50",
+      "unrealized_roe_pct": "25.10",
+      "notional": "9125.50",
+      "initial_margin": "500.00",
+      "isolated_margin": "0.00",
+      "margin_asset": "USDT",
+      "update_time_ms": 1767300000000
+    }
+  ],
+  "fetched_at": "2026-12-12T09:00:00Z",
+  "cached": false
+}
 ```
 
 ### 5.5 Kontrak Charting REST & WebSocket `/ws` Terimplementasi
@@ -1353,9 +1410,9 @@ Seluruh Web Dashboard routes di `src/routes/web.rs` mengikuti konvensi resource-
 | `GET/POST/DELETE /credentials`, `POST /credentials/{id}/default` | `credentials` | `Credentials/Index` | `[DONE]` Pengelola `exchange_accounts` & `exchange_credential_secrets`, set default account, key shredding. |
 | `GET /risk`, `PUT /risk/settings`, `POST /risk/circuit-breaker-resets` | `risk`, `circuit_breaker_resets` | `Risk/Index`, `Redirect` | `[DONE]` Pengaturan `user_trading_profiles` dan manual reset breaker per `exchange_account_id`. |
 | `GET /profile`, `PUT /profile`, `PUT /profile/password`, `POST /profile/telegram/link-token`, `DELETE /profile/telegram` | `profile` | `Profile/Index` | `[DONE]` Profil web, rotasi password, serta penautan/pemutusan akun Telegram (`tg:link:{token}`). |
-| `GET /signals`, `POST /signals` | `signals` | `Signals/Index` | `[TODO M5]` Paste & uji parsing sinyal secara interaktif beserta riwayat sinyal (`signals`, `signal_targets`). |
-| `GET /trades`, `GET /trades/{id}`, `POST /trades/{id}/{approve,reject,emergency-close}` | `trades` | `Trades/Index`, `Trades/Show` | `[TODO M5]` Monitor lifecycle trade, TP dinamis, orders (`REGULAR` vs `ALGO_CONDITIONAL`), fills, `trade_events`, dan eksekusi manual. |
-| `GET /market-data` | `market_data` | `MarketData/Index` | `[TODO M5]` Eksplorasi funding rates, open interest, dan `market_data_issues` dengan quick-links ke `/chart` untuk OHLCV. |
+| `GET /signals`, `POST /signals` | `signals` | `Signals/Index` | `[DONE]` Paste & uji parsing sinyal secara interaktif beserta riwayat sinyal (`signals`, `signal_targets`). |
+| `GET /trades`, `GET /trades/{id}`, `POST /trades/{id}/{approve,reject,emergency-close}` | `trades` | `Trades/Index`, `Trades/Show` | `[DONE]` Monitor lifecycle trade, TP dinamis, orders (`REGULAR` vs `ALGO_CONDITIONAL`), fills, `trade_events`, dan eksekusi manual. |
+| `GET /market-data` | `market_data` | `MarketData/Index` | `[DONE]` Eksplorasi funding rates, open interest, dan `market_data_issues` dengan quick-links ke `/chart` untuk OHLCV. |
 
 ### 6.1 Kontrak Initial Props Rute Inertia Baru M5 & Reuse Infrastruktur Aktif
 

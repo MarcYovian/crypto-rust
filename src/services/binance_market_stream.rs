@@ -22,6 +22,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::config::services::Binance as BinanceServiceConfig;
 use crate::services::kline_aggregator::{CandleBar, ChartTimeframe, MultiTfAggregator};
 use crate::services::price_alert_evaluator::PriceAlertEvaluator;
+use crate::services::redis_ns;
 
 const BINANCE_FAPI_KLINES_URL: &str = "https://fapi.binance.com/fapi/v1/klines";
 const BINANCE_FSTREAM_BASE_URL: &str = "wss://fstream.binance.com/market/stream?streams=";
@@ -36,6 +37,7 @@ const WS_PROACTIVE_RECONNECT_SECS: u64 = 82_800;
 const BINANCE_TICKER_STREAM_URL: &str = "wss://fstream.binance.com/market/stream?streams=!ticker@arr/!markPrice@arr@1s";
 const ACTIVE_SYMBOL_REFRESH_SECS: u64 = 30;
 pub const STREAM_SUBSCRIBE_CHANNEL: &str = "market:stream:subscribe";
+pub const MARK_PRICE_HEARTBEAT_KEY: &str = "stream:mark_price:last";
 const MAX_SUBSCRIBE_BATCH_SIZE: usize = 50;
 const SUBSCRIBE_FRAME_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -239,7 +241,7 @@ pub async fn load_active_binance_instruments(instrument_ids: Option<&[i32]>) -> 
 
 pub async fn notify_stream_subscribe(instrument_id: i32) -> laravel::Result<()> {
     let _: usize = redis::default_connection()?
-        .publish(STREAM_SUBSCRIBE_CHANNEL, instrument_id.to_string())
+        .publish(&redis_ns::channel(STREAM_SUBSCRIBE_CHANNEL), instrument_id.to_string())
         .await?;
     Ok(())
 }
@@ -391,7 +393,7 @@ pub async fn warmup_aggregators(instruments: &[ActiveInstrument]) -> laravel::Re
         for tf in ChartTimeframe::ALL {
             if let Some(bar) = agg.current_bar(tf) {
                 let payload = RedisCandlePayload::from_bar(ticker, tf, *bar);
-                let key = format!("live:{ticker}:{}", tf.as_str());
+                let key = redis_ns::key(&format!("live:{ticker}:{}", tf.as_str()));
                 let json = serde_json::to_string(&payload).map_err(err_msg)?;
                 entries.push((key, json));
             }
@@ -536,7 +538,7 @@ async fn run_startup_micro_backfill() -> laravel::Result<()> {
 }
 
 async fn overlay_live_redis_bar(inst: &ActiveInstrument, aggregators: &mut HashMap<i32, MultiTfAggregator>) {
-    let key = format!("live:{}:1m", inst.ticker);
+    let key = redis_ns::key(&format!("live:{}:1m", inst.ticker));
     let Ok(Some(payload)) = redis::get(&key).await else {
         return;
     };
@@ -561,6 +563,16 @@ async fn overlay_live_redis_bar(inst: &ActiveInstrument, aggregators: &mut HashM
     }
 }
 
+pub async fn write_mark_price_heartbeat() -> laravel::Result<()> {
+    let now_secs = laravel::now().timestamp().as_second().to_string();
+    redis::set_ex(redis_ns::key(MARK_PRICE_HEARTBEAT_KEY), now_secs, 2.minutes()).await
+}
+
+pub async fn clear_mark_price_heartbeat() -> laravel::Result<()> {
+    let _ = redis::del(redis_ns::key(MARK_PRICE_HEARTBEAT_KEY)).await;
+    Ok(())
+}
+
 async fn run_ticker_stream_loop(mut active_symbols: HashSet<String>, shutdown: Shutdown) -> laravel::Result<()> {
     let mut mark_prices: HashMap<String, MarkPriceInfo> = HashMap::new();
     let mut alert_evaluator = PriceAlertEvaluator::new().await?;
@@ -569,6 +581,7 @@ async fn run_ticker_stream_loop(mut active_symbols: HashSet<String>, shutdown: S
     let (subscribe_tx, mut subscribe_rx) = mpsc::unbounded_channel::<i32>();
     spawn_stream_subscribe_listener(subscribe_tx, shutdown.clone());
     let mut backoff_secs = 1_u64;
+    let mut last_heartbeat_at: Option<i64> = None;
     let mut refresh_interval = tokio::time::interval(Duration::from_secs(ACTIVE_SYMBOL_REFRESH_SECS));
     refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut alert_refresh_interval = tokio::time::interval(Duration::from_secs(60));
@@ -592,6 +605,7 @@ async fn run_ticker_stream_loop(mut active_symbols: HashSet<String>, shutdown: S
                     task::select! {
                         _ = shutdown.wait() => {
                             let _ = write.send(Message::Close(None)).await;
+                            let _ = clear_mark_price_heartbeat().await;
                             return Ok(());
                         }
                         _ = tokio::time::sleep_until(reconnect_deadline) => {
@@ -652,19 +666,30 @@ async fn run_ticker_stream_loop(mut active_symbols: HashSet<String>, shutdown: S
                                     }
                                 }
                                 Some(Ok(Message::Text(text))) => {
-                                    match handle_ticker_ws_text_frame_with_snapshots(
+                                    match handle_ticker_ws_text_frame_inner(
                                         &text,
                                         &active_symbols,
                                         &mut mark_prices,
                                     )
                                     .await
                                     {
-                                        Ok(snapshots) if !snapshots.is_empty() => {
-                                            if let Err(err) = alert_evaluator.evaluate_snapshots(&snapshots).await {
+                                        Ok((snapshots, saw_stream_activity)) => {
+                                            if saw_stream_activity {
+                                                let now_secs = laravel::now().timestamp().as_second();
+                                                if last_heartbeat_at.is_none_or(|prev| now_secs > prev) {
+                                                    if let Err(err) = write_mark_price_heartbeat().await {
+                                                        tracing::warn!(error = %err, "Failed writing mark-price stream heartbeat");
+                                                    } else {
+                                                        last_heartbeat_at = Some(now_secs);
+                                                    }
+                                                }
+                                            }
+                                            if !snapshots.is_empty()
+                                                && let Err(err) = alert_evaluator.evaluate_snapshots(&snapshots).await
+                                            {
                                                 tracing::warn!(error = %err, "Failed evaluating price alerts");
                                             }
                                         }
-                                        Ok(_) => {}
                                         Err(err) => {
                                             tracing::warn!(error = %err, "Failed handling WS ticker frame");
                                         }
@@ -707,6 +732,7 @@ async fn run_ticker_stream_loop(mut active_symbols: HashSet<String>, shutdown: S
         }
     }
 
+    let _ = clear_mark_price_heartbeat().await;
     Ok(())
 }
 
@@ -725,19 +751,29 @@ pub async fn handle_ticker_ws_text_frame_with_snapshots(
     active_symbols: &HashSet<String>,
     mark_prices: &mut HashMap<String, MarkPriceInfo>,
 ) -> laravel::Result<Vec<TickerSnapshot>> {
+    let (snapshots, _) = handle_ticker_ws_text_frame_inner(text, active_symbols, mark_prices).await?;
+    Ok(snapshots)
+}
+
+async fn handle_ticker_ws_text_frame_inner(
+    text: &str,
+    active_symbols: &HashSet<String>,
+    mark_prices: &mut HashMap<String, MarkPriceInfo>,
+) -> laravel::Result<(Vec<TickerSnapshot>, bool)> {
     let Ok(msg) = serde_json::from_str::<WsTickerCombinedMessage>(text) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     };
     let Some(items) = msg.data else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     };
     if items.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
 
     let is_mark_price_stream = msg.stream.contains("markPrice");
     let is_ticker_stream = msg.stream.contains("ticker");
     let mut snapshots = Vec::new();
+    let mut saw_mark_price_update = false;
     let fallback_now = laravel::now().timestamp().as_second();
 
     for raw_item in items {
@@ -761,6 +797,7 @@ pub async fn handle_ticker_ws_text_frame_with_snapshots(
                 continue;
             };
             let next_funding_time = item.next_funding_time.filter(|&t| t > 0);
+            saw_mark_price_update = true;
             mark_prices.insert(
                 symbol,
                 MarkPriceInfo {
@@ -824,8 +861,9 @@ pub async fn handle_ticker_ws_text_frame_with_snapshots(
         }
     }
 
+    let saw_activity = saw_mark_price_update || !snapshots.is_empty();
     if snapshots.is_empty() {
-        return Ok(snapshots);
+        return Ok((snapshots, saw_activity));
     }
 
     let mut published = Vec::with_capacity(snapshots.len());
@@ -837,14 +875,16 @@ pub async fn handle_ticker_ws_text_frame_with_snapshots(
     let () = redis::default_connection()?
         .pipeline(|pipe| {
             for (symbol, json) in &published {
-                let key = format!("ticker:{symbol}");
+                let raw = format!("ticker:{symbol}");
+                let key = redis_ns::key(&raw);
+                let channel = redis_ns::channel(&raw);
                 pipe.set_ex(&key, json, REDIS_LIVE_TTL_SECS).ignore();
-                pipe.publish(&key, json).ignore();
+                pipe.publish(&channel, json).ignore();
             }
         })
         .await?;
 
-    Ok(snapshots)
+    Ok((snapshots, saw_activity))
 }
 
 struct ShardAdmitCtx<'a> {
@@ -860,11 +900,7 @@ struct ShardAdmitCtx<'a> {
     http_client: &'a reqwest::Client,
 }
 
-async fn admit_new_instruments(
-    candidates: Vec<ActiveInstrument>,
-    queue_ws_subscribe: bool,
-    ctx: ShardAdmitCtx<'_>,
-) {
+async fn admit_new_instruments(candidates: Vec<ActiveInstrument>, queue_ws_subscribe: bool, ctx: ShardAdmitCtx<'_>) {
     if candidates.is_empty() {
         return;
     }
@@ -905,7 +941,8 @@ async fn admit_new_instruments(
     let now = laravel::now();
 
     for inst in accepted {
-        ctx.instrument_by_ticker.insert(inst.ticker.to_ascii_uppercase(), inst.id);
+        ctx.instrument_by_ticker
+            .insert(inst.ticker.to_ascii_uppercase(), inst.id);
         ctx.shard_ids.push(inst.id);
         ctx.aggregators.entry(inst.id).or_default();
 
@@ -918,7 +955,8 @@ async fn admit_new_instruments(
 
         let client = ctx.http_client.clone();
         let done_tx = ctx.backfill_done_tx.clone();
-        let start_ms = compute_recent_backfill_start_ms(now.clone(), inst.onboard_date, max_epochs.get(&inst.id).copied());
+        let start_ms =
+            compute_recent_backfill_start_ms(now.clone(), inst.onboard_date, max_epochs.get(&inst.id).copied());
         let bg_inst = inst.clone();
         ctx.shard.push(inst);
 
@@ -935,10 +973,7 @@ async fn admit_new_instruments(
     }
 }
 
-async fn refresh_instrument_after_backfill(
-    inst: &ActiveInstrument,
-    aggregators: &mut HashMap<i32, MultiTfAggregator>,
-) {
+async fn refresh_instrument_after_backfill(inst: &ActiveInstrument, aggregators: &mut HashMap<i32, MultiTfAggregator>) {
     match warmup_aggregators(std::slice::from_ref(inst)).await {
         Ok(mut warmed) => {
             if let Some(mut fresh_agg) = warmed.remove(&inst.id) {
@@ -971,7 +1006,7 @@ fn spawn_stream_subscribe_listener(tx: mpsc::UnboundedSender<i32>, shutdown: Shu
 
         while !shutdown.is_requested() {
             let subscription = match redis::default_connection() {
-                Ok(connection) => match connection.subscribe(STREAM_SUBSCRIBE_CHANNEL).await {
+                Ok(connection) => match connection.subscribe(redis_ns::channel(STREAM_SUBSCRIBE_CHANNEL)).await {
                     Ok(subscription) => {
                         backoff_secs = 1;
                         Some(subscription)
@@ -1329,8 +1364,8 @@ pub async fn handle_ws_text_frame(
         let mut items = Vec::with_capacity(updates.len());
         for (tf, bar) in updates {
             let tf_str = tf.as_str();
-            let key = format!("live:{symbol}:{tf_str}");
-            let channel = format!("candle:{symbol}:{tf_str}");
+            let key = redis_ns::key(&format!("live:{symbol}:{tf_str}"));
+            let channel = redis_ns::channel(&format!("candle:{symbol}:{tf_str}"));
             let payload = RedisCandlePayload::from_bar(&symbol, tf, bar);
             let json = serde_json::to_string(&payload).map_err(err_msg)?;
             items.push((key, channel, json));
@@ -1365,7 +1400,7 @@ async fn seed_aggregators_to_redis(
         for tf in ChartTimeframe::ALL {
             if let Some(bar) = agg.current_bar(tf) {
                 let payload = RedisCandlePayload::from_bar(&inst.ticker, tf, *bar);
-                let key = format!("live:{}:{}", inst.ticker, tf.as_str());
+                let key = redis_ns::key(&format!("live:{}:{}", inst.ticker, tf.as_str()));
                 let json = serde_json::to_string(&payload).map_err(err_msg)?;
                 entries.push((key, json));
             }
@@ -1513,7 +1548,7 @@ pub(crate) fn resolve_binance_fapi_klines_url() -> String {
 fn binance_weight_cooldown_key(klines_url: &str) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     klines_url.hash(&mut hasher);
-    format!("binance:fapi:weight_cooldown:{:016x}", hasher.finish())
+    redis_ns::key(&format!("binance:fapi:weight_cooldown:{:016x}", hasher.finish()))
 }
 
 pub(crate) async fn is_binance_weight_cooldown_active(klines_url: &str) -> bool {
@@ -1531,7 +1566,7 @@ async fn record_binance_weight_cooldown(klines_url: &str, secs: u64) {
     let key = binance_weight_cooldown_key(klines_url);
     let result: laravel::Result<()> = match redis::default_connection() {
         Ok(conn) => conn.command("SET").arg(&key).arg("1").arg("EX").arg(secs.max(1)).await,
-        Err(err) => Err(err.into()),
+        Err(err) => Err(err),
     };
     if let Err(err) = result {
         tracing::warn!(error = %err, "Failed recording Binance weight cooldown in Redis");
@@ -1571,10 +1606,7 @@ pub(crate) async fn fetch_klines_with_options(
 ) -> laravel::Result<Vec<Vec<serde_json::Value>>> {
     let mut attempt = 0_u32;
 
-    let mut params = vec![
-        ("symbol", ticker.to_string()),
-        ("interval", interval.to_string()),
-    ];
+    let mut params = vec![("symbol", ticker.to_string()), ("interval", interval.to_string())];
     if let Some(start) = start_ms {
         params.push(("startTime", start.to_string()));
     }
@@ -1584,12 +1616,7 @@ pub(crate) async fn fetch_klines_with_options(
     params.push(("limit", limit.clamp(1, KLINES_PAGE_LIMIT).to_string()));
 
     loop {
-        let resp = client
-            .get(klines_url)
-            .query(&params)
-            .send()
-            .await
-            .map_err(err_msg)?;
+        let resp = client.get(klines_url).query(&params).send().await.map_err(err_msg)?;
 
         if let Some(weight_val) = resp
             .headers()
@@ -2045,10 +2072,7 @@ mod tests {
 
         // Stale MAX(time) older than 24h -> capped at 24h ago
         let stale_max = now.minus(10.days()).timestamp().as_second();
-        assert_eq!(
-            compute_recent_backfill_start_ms(now, None, Some(stale_max)),
-            day_ago_ms
-        );
+        assert_eq!(compute_recent_backfill_start_ms(now, None, Some(stale_max)), day_ago_ms);
     }
 
     #[test]

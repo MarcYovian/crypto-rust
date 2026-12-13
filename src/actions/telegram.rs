@@ -11,6 +11,7 @@ use serde_json::json;
 
 use crate::actions::risk::record_audit_event;
 use crate::models::{User, UserTelegramIdentity, UserTelegramIdentityPolicy};
+use crate::services::redis_ns;
 
 pub const LINK_TOKEN_TTL_SECS: u64 = 600;
 const LINK_TOKEN_BYTES: usize = 16;
@@ -69,7 +70,7 @@ pub enum TelegramActionError {
 }
 
 pub fn link_token_key(token: &str) -> String {
-    format!("tg:link:{token}")
+    redis_ns::key(&format!("tg:link:{token}"))
 }
 
 pub async fn get_identity_summary_for_user(user_id: u64) -> laravel::Result<Option<TelegramIdentitySummaryDto>> {

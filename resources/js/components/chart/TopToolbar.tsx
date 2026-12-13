@@ -28,6 +28,7 @@ import {
     SettingsIcon,
     SlidersIcon,
     TrashIcon,
+    TrendingUpIcon,
 } from '@/components/Icons';
 import type { ChartLayoutDto, ChartStyleType, ChartTimeframe, InstrumentDto } from '@/types';
 
@@ -61,6 +62,7 @@ export interface TopToolbarProps {
     showGrid: boolean;
     magnetMode: boolean;
     showCountdown: boolean;
+    showPositions: boolean;
     layoutName: string;
     savedLayouts: ChartLayoutDto[];
     activeLayoutId: string | null;
@@ -70,6 +72,7 @@ export interface TopToolbarProps {
     rightPanelOpen: boolean;
     replayActive?: boolean;
     activeAlertCount?: number;
+    activePositionCount?: number;
     onOpenDrawer: () => void;
     onOpenSymbolModal: () => void;
     onChangeTimeframe: (tf: ChartTimeframe) => void;
@@ -81,6 +84,7 @@ export interface TopToolbarProps {
     onToggleGrid: () => void;
     onToggleMagnet: () => void;
     onToggleCountdown: () => void;
+    onTogglePositions: () => void;
     onChangeLayoutName: (name: string) => void;
     onNewLayout: () => void;
     onLoadLayout: (layout: ChartLayoutDto) => void;
@@ -103,6 +107,7 @@ export default function TopToolbar({
     showGrid,
     magnetMode,
     showCountdown,
+    showPositions,
     layoutName,
     savedLayouts,
     activeLayoutId,
@@ -112,6 +117,7 @@ export default function TopToolbar({
     rightPanelOpen,
     replayActive = false,
     activeAlertCount = 0,
+    activePositionCount = 0,
     onOpenDrawer,
     onOpenSymbolModal,
     onChangeTimeframe,
@@ -123,6 +129,7 @@ export default function TopToolbar({
     onToggleGrid,
     onToggleMagnet,
     onToggleCountdown,
+    onTogglePositions,
     onChangeLayoutName,
     onNewLayout,
     onLoadLayout,
@@ -620,6 +627,36 @@ export default function TopToolbar({
                                             />
                                         </span>
                                     </button>
+
+                                    <button
+                                        type="button"
+                                        onClick={onTogglePositions}
+                                        aria-pressed={showPositions}
+                                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-fg-secondary transition-colors hover:bg-white/[0.06] hover:text-fg-primary"
+                                    >
+                                        <span className="flex items-center gap-2">
+                                            <TrendingUpIcon className="h-3.5 w-3.5 text-fg-muted" />
+                                            <span>Positions</span>
+                                            {activePositionCount > 0 && (
+                                                <span className="tabular-metric rounded-full bg-accent-500/20 px-1.5 py-0.2 text-[10px] font-semibold text-accent-200">
+                                                    {activePositionCount}
+                                                </span>
+                                            )}
+                                        </span>
+                                        <span
+                                            className={[
+                                                'h-4 w-7 rounded-full p-0.5 transition-colors',
+                                                showPositions ? 'bg-accent-600' : 'bg-white/[0.12]',
+                                            ].join(' ')}
+                                        >
+                                            <span
+                                                className={[
+                                                    'block h-3 w-3 rounded-full bg-white transition-transform',
+                                                    showPositions ? 'translate-x-3' : 'translate-x-0',
+                                                ].join(' ')}
+                                            />
+                                        </span>
+                                    </button>
                                 </div>
                             </div>
                         )}
@@ -904,8 +941,16 @@ export default function TopToolbar({
                                             active: showCountdown,
                                             onClick: onToggleCountdown,
                                             Icon: ClockIcon,
+                                            badge: 0,
                                         },
-                                    ].map(({ label, active, onClick, Icon }) => (
+                                        {
+                                            label: 'Positions',
+                                            active: showPositions,
+                                            onClick: onTogglePositions,
+                                            Icon: TrendingUpIcon,
+                                            badge: activePositionCount,
+                                        },
+                                    ].map(({ label, active, onClick, Icon, badge }) => (
                                         <button
                                             key={label}
                                             type="button"
@@ -916,6 +961,11 @@ export default function TopToolbar({
                                             <span className="flex items-center gap-1.5 truncate">
                                                 <Icon className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
                                                 <span className="truncate">{label}</span>
+                                                {badge != null && badge > 0 && (
+                                                    <span className="tabular-metric rounded-full bg-accent-500/20 px-1.5 py-0.2 text-[10px] font-semibold text-accent-200">
+                                                        {badge}
+                                                    </span>
+                                                )}
                                             </span>
                                             <span
                                                 className={[

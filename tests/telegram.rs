@@ -1,8 +1,14 @@
 use app::config::services::Telegram as TelegramConfig;
-use app::models::{TradeEvent, User, UserTelegramIdentity, UserTelegramIdentityPolicy, UserTradingProfile};
+use app::jobs::ProcessTelegramUpdate;
+use app::models::{
+    ExchangeAccount, ExchangeCredentialSecret, TradeEvent, User, UserTelegramIdentity, UserTelegramIdentityPolicy,
+    UserTradingProfile,
+};
+use app::services::redis_ns;
 use app::services::telegram as telegram_service;
 use app::testing::TEST_TELEGRAM_WEBHOOK_SECRET;
 use laravel::auth::Access;
+use laravel::db;
 use laravel::redis;
 use laravel::testing::prelude::*;
 use rand::RngCore;
@@ -236,7 +242,7 @@ async fn api_link_token_links_web_user_once(app: Application) -> laravel::Result
     assert_eq!(token.len(), 32);
     assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
 
-    let stored_user_id = redis::get(format!("tg:link:{token}")).await?;
+    let stored_user_id = redis::get(redis_ns::key(&format!("tg:link:{token}"))).await?;
     assert_eq!(stored_user_id.as_deref(), Some(user.id.to_string().as_str()));
 
     let tg_user_id = unique_tg_id();
@@ -256,7 +262,7 @@ async fn api_link_token_links_web_user_once(app: Application) -> laravel::Result
         .assert_status(200)
         .assert_json_path("data.status", "QUEUED");
 
-    assert!(redis::get(format!("tg:link:{token}")).await?.is_none());
+    assert!(redis::get(redis_ns::key(&format!("tg:link:{token}"))).await?.is_none());
 
     let identity = UserTelegramIdentity::find_or_fail(user.id).await?;
     assert_eq!(identity.telegram_user_id, tg_user_id);
@@ -450,6 +456,306 @@ async fn testing_mode_disables_bot_token_and_send_message_is_noop(app: Applicati
     );
 
     telegram_service::send_message(123_456_789, "test no-op message").await?;
+
+    Ok(())
+}
+
+#[derive(Debug, db::FromRow)]
+struct QueuedJobRow {
+    id: i64,
+    payload: String,
+}
+
+#[tokio::test]
+async fn webhook_seals_onboarding_api_key_and_secret_in_database_queue() -> laravel::Result<()> {
+    let app = app::testing::configure()
+        .with_env("QUEUE_CONNECTION", "database")
+        .create();
+
+    app.scope(async || {
+        let user = User::factory().create().await?;
+        UserTradingProfile::factory()
+            .for_(UserTradingProfile::user, &user)
+            .create()
+            .await?;
+        let tg_user_id = unique_tg_id();
+        let chat_id = tg_user_id + 100;
+        UserTelegramIdentity::factory()
+            .for_(UserTelegramIdentity::user, &user)
+            .state(move |identity, _| identity.telegram_user_id(tg_user_id).telegram_chat_id(chat_id))
+            .create()
+            .await?;
+
+        let api_key_plain = "BINANCE_PLAIN_API_KEY_TEST_987654";
+        let api_secret_plain = "BINANCE_PLAIN_API_SECRET_TEST_123456";
+
+        // Step 1: start onboarding wizard
+        app.post("/api/v1/webhooks/telegram")
+            .header("x-telegram-bot-api-secret-token", TEST_TELEGRAM_WEBHOOK_SECRET)
+            .json(telegram_message_payload(
+                unique_update_id(),
+                tg_user_id,
+                chat_id,
+                Some("onboard_tester"),
+                Some("Onboard"),
+                "🔑 Setup Exchange API",
+            ))
+            .await
+            .assert_status(200)
+            .assert_json_path("data.status", "QUEUED");
+
+        let rows = db::query!("SELECT id, payload::text AS payload FROM jobs ORDER BY id ASC")
+            .select_as::<QueuedJobRow>()
+            .await?;
+        assert_eq!(rows.len(), 1);
+        let setup_payload: serde_json::Value = serde_json::from_str(&rows[0].payload)?;
+        let setup_sealed = setup_payload["data"]["sealed_update"]
+            .as_str()
+            .expect("sealed_update string")
+            .to_owned();
+        app.job(ProcessTelegramUpdate {
+            sealed_update: setup_sealed,
+        })
+        .await
+        .assert_succeeded();
+        let setup_id = rows[0].id;
+        db::query!("DELETE FROM jobs WHERE id = {setup_id}").delete().await?;
+
+        // Step 2: submit API key -> must not land in plaintext in `jobs`
+        app.post("/api/v1/webhooks/telegram")
+            .header("x-telegram-bot-api-secret-token", TEST_TELEGRAM_WEBHOOK_SECRET)
+            .json(telegram_message_payload(
+                unique_update_id(),
+                tg_user_id,
+                chat_id,
+                Some("onboard_tester"),
+                Some("Onboard"),
+                api_key_plain,
+            ))
+            .await
+            .assert_status(200)
+            .assert_json_path("data.status", "QUEUED");
+
+        let key_rows = db::query!("SELECT id, payload::text AS payload FROM jobs ORDER BY id ASC")
+            .select_as::<QueuedJobRow>()
+            .await?;
+        assert_eq!(key_rows.len(), 1);
+        assert!(
+            !key_rows[0].payload.contains(api_key_plain),
+            "plaintext api_key must never appear in jobs.payload"
+        );
+        let key_payload: serde_json::Value = serde_json::from_str(&key_rows[0].payload)?;
+        let key_sealed = key_payload["data"]["sealed_update"]
+            .as_str()
+            .expect("sealed_update string")
+            .to_owned();
+        app.job(ProcessTelegramUpdate {
+            sealed_update: key_sealed,
+        })
+        .await
+        .assert_succeeded();
+        let key_id = key_rows[0].id;
+        db::query!("DELETE FROM jobs WHERE id = {key_id}").delete().await?;
+
+        // Step 3: submit API secret -> must not land in plaintext in `jobs`
+        app.post("/api/v1/webhooks/telegram")
+            .header("x-telegram-bot-api-secret-token", TEST_TELEGRAM_WEBHOOK_SECRET)
+            .json(telegram_message_payload(
+                unique_update_id(),
+                tg_user_id,
+                chat_id,
+                Some("onboard_tester"),
+                Some("Onboard"),
+                api_secret_plain,
+            ))
+            .await
+            .assert_status(200)
+            .assert_json_path("data.status", "QUEUED");
+
+        let secret_rows = db::query!("SELECT id, payload::text AS payload FROM jobs ORDER BY id ASC")
+            .select_as::<QueuedJobRow>()
+            .await?;
+        assert_eq!(secret_rows.len(), 1);
+        assert!(
+            !secret_rows[0].payload.contains(api_secret_plain),
+            "plaintext api_secret must never appear in jobs.payload"
+        );
+        let secret_payload: serde_json::Value = serde_json::from_str(&secret_rows[0].payload)?;
+        let secret_sealed = secret_payload["data"]["sealed_update"]
+            .as_str()
+            .expect("sealed_update string")
+            .to_owned();
+        app.job(ProcessTelegramUpdate {
+            sealed_update: secret_sealed,
+        })
+        .await
+        .assert_succeeded();
+
+        let account = ExchangeAccount::query()
+            .filter(ExchangeAccount::user_id.eq(user.id))
+            .first_or_fail()
+            .await?;
+        let cred = ExchangeCredentialSecret::find_or_fail(account.id).await?;
+        assert_eq!(cred.api_key_masked, "BINA...7654");
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn webhook_rate_limits_above_60_requests_per_minute(app: Application) -> laravel::Result<()> {
+    let tg_id = unique_tg_id();
+    let payload = telegram_message_payload(unique_update_id(), tg_id, tg_id, Some("flood"), Some("Flood"), "ping");
+
+    for _ in 0..60 {
+        app.post("/api/v1/webhooks/telegram")
+            .header("x-telegram-bot-api-secret-token", TEST_TELEGRAM_WEBHOOK_SECRET)
+            .json(payload.clone())
+            .await
+            .assert_status(200);
+    }
+
+    app.post("/api/v1/webhooks/telegram")
+        .header("x-telegram-bot-api-secret-token", TEST_TELEGRAM_WEBHOOK_SECRET)
+        .json(payload)
+        .await
+        .assert_status(429);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn web_profile_telegram_link_token_and_unlink_parity_work(app: Application) -> laravel::Result<()> {
+    let user = User::factory()
+        .create()
+        .email("tg-web@example.com")
+        .password("SecretPass123!")
+        .await?;
+    UserTradingProfile::factory()
+        .for_(UserTradingProfile::user, &user)
+        .create()
+        .await?;
+
+    let login_res = app
+        .post("/login")
+        .form(json!({
+            "email": "tg-web@example.com",
+            "password": "SecretPass123!",
+        }))
+        .await;
+    login_res.assert_redirect_to("/dashboard");
+
+    // 1. POST /profile/telegram/link-token -> 302 to /profile with flash.telegram_link_token + Redis key
+    let link_res = app
+        .post("/profile/telegram/link-token")
+        .with_cookies_from(&login_res)
+        .from("/profile")
+        .await;
+    link_res
+        .assert_status(302)
+        .assert_redirect_to("/profile")
+        .assert_session_has(
+            "success",
+            "Telegram linking token generated. Send /start <token> to the bot within 10 minutes.",
+        );
+
+    let profile_page = app.get("/profile").with_cookies_from(&link_res).await;
+    let inertia_page = profile_page.assert_status(200).assert_inertia();
+    assert_eq!(inertia_page.page().component, "Profile/Index");
+
+    let token = inertia_page.page().props["flash"]["telegram_link_token"]
+        .as_str()
+        .expect("flash.telegram_link_token must be present")
+        .to_owned();
+    assert_eq!(token.len(), 32);
+    assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    let stored_user_id = redis::get(redis_ns::key(&format!("tg:link:{token}"))).await?;
+    assert_eq!(stored_user_id.as_deref(), Some(user.id.to_string().as_str()));
+
+    // Link identity via webhook /start <token>
+    let tg_user_id = unique_tg_id();
+    let chat_id = tg_user_id + 77;
+    app.post("/api/v1/webhooks/telegram")
+        .header("x-telegram-bot-api-secret-token", TEST_TELEGRAM_WEBHOOK_SECRET)
+        .json(telegram_message_payload(
+            unique_update_id(),
+            tg_user_id,
+            chat_id,
+            Some("web_parity_trader"),
+            Some("WebParity"),
+            &format!("/start {token}"),
+        ))
+        .await
+        .assert_status(200)
+        .assert_json_path("data.status", "QUEUED");
+
+    assert!(UserTelegramIdentity::find(user.id).await?.is_some());
+
+    // 2. DELETE /profile/telegram -> 302 to /profile + DB deletion + TELEGRAM_UNLINKED audit log
+    let unlink_res = app
+        .delete("/profile/telegram")
+        .with_cookies_from(&login_res)
+        .from("/profile")
+        .await;
+    unlink_res
+        .assert_status(302)
+        .assert_redirect_to("/profile")
+        .assert_session_has("success", "Telegram account unlinked successfully.");
+
+    assert!(UserTelegramIdentity::find(user.id).await?.is_none());
+
+    let unlinked_events = TradeEvent::query()
+        .filter(TradeEvent::user_id.eq(user.id) & TradeEvent::event_type.eq("TELEGRAM_UNLINKED"))
+        .get()
+        .await?;
+    assert_eq!(unlinked_events.len(), 1);
+    assert_eq!(unlinked_events[0].payload["telegram_user_id"], tg_user_id);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn api_delete_telegram_unlinks_identity_and_records_audit(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let tg_user_id = unique_tg_id();
+    let chat_id = tg_user_id + 88;
+
+    UserTelegramIdentity::factory()
+        .for_(UserTelegramIdentity::user, &user)
+        .state(move |identity, _| {
+            identity
+                .telegram_user_id(tg_user_id)
+                .telegram_chat_id(chat_id)
+                .telegram_username(Some("api_unlink_user".to_owned()))
+        })
+        .create()
+        .await?;
+
+    app.delete("/api/v1/users/telegram")
+        .acting_as(&user)
+        .header("x-trace-id", "trace-tg-api-unlink-1")
+        .await
+        .assert_status(200)
+        .assert_header("x-trace-id", "trace-tg-api-unlink-1")
+        .assert_json_path("success", true)
+        .assert_json_path("data.unlinked", true);
+
+    assert!(UserTelegramIdentity::find(user.id).await?.is_none());
+
+    let unlinked_events = TradeEvent::query()
+        .filter(TradeEvent::user_id.eq(user.id) & TradeEvent::event_type.eq("TELEGRAM_UNLINKED"))
+        .get()
+        .await?;
+    assert_eq!(unlinked_events.len(), 1);
+    assert_eq!(unlinked_events[0].payload["telegram_user_id"], tg_user_id);
+
+    // Unlinking again when no identity exists returns 404
+    app.delete("/api/v1/users/telegram")
+        .acting_as(&user)
+        .await
+        .assert_status(404);
 
     Ok(())
 }

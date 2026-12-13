@@ -6,9 +6,10 @@ use app::actions::instruments::{
     BINANCE_MISS_SYNC_COOLDOWN_KEY, BINANCE_SYNC_LOCK_KEY, BINANCE_SYNCED_MARKER_KEY, find_active_by_id,
 };
 use app::http::handlers::ws::CandlePubSubHub;
-use app::models::{ChartLayout, Instrument, LayoutIndicator, User};
+use app::models::{ChartLayout, ExchangeAccount, Instrument, LayoutIndicator, Signal, Trade, TradeTarget, User};
 use app::services::binance_market_stream::{RedisCandlePayload, STREAM_SUBSCRIBE_CHANNEL};
 use app::services::kline_aggregator::{CandleBar, ChartTimeframe};
+use app::services::redis_ns;
 use laravel::db;
 use laravel::redis::{self, Commands};
 use laravel::stream::StreamExt;
@@ -103,6 +104,58 @@ async fn chart_routes_require_authentication(app: Application) -> laravel::Resul
     let auth_user = User::factory().create().await?;
     // Authenticated request without WebSocket upgrade headers reaches handler and returns 400.
     app.get("/ws").acting_as(&auth_user).await.assert_status(400);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn ws_rejects_missing_or_mismatched_origin_with_403(app: Application) -> laravel::Result<()> {
+    let auth_user = User::factory().create().await?;
+
+    // Missing Origin on WebSocket upgrade request is rejected with 403.
+    app.get("/ws")
+        .acting_as(&auth_user)
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-version", "13")
+        .await
+        .assert_status(403);
+
+    // Mismatched Origin on WebSocket upgrade request is rejected with 403.
+    app.get("/ws")
+        .acting_as(&auth_user)
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-version", "13")
+        .header("origin", "https://evil.example")
+        .await
+        .assert_status(403);
+
+    // Mismatched port Origin is also rejected with 403.
+    app.get("/ws")
+        .acting_as(&auth_user)
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-version", "13")
+        .header("origin", "http://localhost:9999")
+        .await
+        .assert_status(403);
+
+    // Matching APP_URL Origin passes origin validation (reaches OnUpgrade check -> 426 in TestRequest).
+    let app_origin = app.config().app.url.clone();
+    let allowed_res = app
+        .get("/ws")
+        .acting_as(&auth_user)
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-version", "13")
+        .header("origin", &app_origin)
+        .await;
+    assert_ne!(allowed_res.status().as_u16(), 403);
 
     Ok(())
 }
@@ -290,7 +343,7 @@ async fn candles_endpoint_merges_redis_live_bar(app: Application) -> laravel::Re
             is_closed: false,
         },
     );
-    let key_1m = format!("live:{}:1m", instrument.ticker);
+    let key_1m = redis_ns::key(&format!("live:{}:1m", instrument.ticker));
     let payload_json = serde_json::to_string(&live_replace)?;
     let _: () = redis::default_connection()?
         .pipeline(|pipe| {
@@ -351,7 +404,7 @@ async fn candles_endpoint_merges_redis_live_bar(app: Application) -> laravel::Re
 
     // 5m live merge replacement + `to <= bucket_5m` pagination guard.
     let bucket_5m = now_secs.div_euclid(300) * 300;
-    let key_5m = format!("live:{}:5m", instrument.ticker);
+    let key_5m = redis_ns::key(&format!("live:{}:5m", instrument.ticker));
     let live_5m = RedisCandlePayload::from_bar(
         &instrument.ticker,
         ChartTimeframe::M5,
@@ -786,7 +839,7 @@ async fn candle_pubsub_hub_fans_out_redis_messages(app: Application) -> laravel:
     .to_string();
 
     let _: usize = redis::default_connection()?
-        .publish("candle:TESTPUBSUBBTCUSDT:1m", &payload)
+        .publish(&redis_ns::channel("candle:TESTPUBSUBBTCUSDT:1m"), &payload)
         .await?;
 
     let received_1 = tokio::time::timeout(std::time::Duration::from_secs(2), rx1.recv())
@@ -826,7 +879,7 @@ async fn candle_pubsub_hub_fans_out_redis_messages(app: Application) -> laravel:
     .to_string();
 
     let _: usize = redis::default_connection()?
-        .publish("ticker:TESTPUBSUBBTCUSDT", &ticker_payload)
+        .publish(&redis_ns::channel("ticker:TESTPUBSUBBTCUSDT"), &ticker_payload)
         .await?;
 
     let ticker_received = tokio::time::timeout(std::time::Duration::from_secs(2), ticker_rx.recv())
@@ -849,20 +902,7 @@ fn kline_row(
     close: &str,
     volume: &str,
 ) -> serde_json::Value {
-    json!([
-        open_ms,
-        open,
-        high,
-        low,
-        close,
-        volume,
-        close_ms,
-        "0",
-        1,
-        "0",
-        "0",
-        "0"
-    ])
+    json!([open_ms, open, high, low, close, volume, close_ms, "0", 1, "0", "0", "0"])
 }
 
 #[tokio::test]
@@ -902,7 +942,7 @@ async fn candles_endpoint_hydrates_1m_from_binance_rest_and_flips_streaming() ->
         assert!(!instrument.is_streaming);
 
         let mut sub = redis::default_connection()?
-            .subscribe(STREAM_SUBSCRIBE_CHANNEL)
+            .subscribe(redis_ns::channel(STREAM_SUBSCRIBE_CHANNEL))
             .await?;
 
         let to_ts = base_secs + 5 * 60;
@@ -1010,10 +1050,7 @@ async fn candles_endpoint_fast_paths_1d_hydration_without_1m_rows() -> laravel::
         let instrument = Instrument::factory().binance().streaming().create().await?;
 
         let res = app
-            .get(format!(
-                "/api/v1/candles?instrument_id={}&tf=1d&limit=3",
-                instrument.id
-            ))
+            .get(format!("/api/v1/candles?instrument_id={}&tf=1d&limit=3", instrument.id))
             .acting_as(&user)
             .await;
         res.assert_ok()
@@ -1187,7 +1224,7 @@ async fn clear_instrument_sync_redis_keys() -> laravel::Result<()> {
         BINANCE_MISS_SYNC_COOLDOWN_KEY,
         BINANCE_SYNC_LOCK_KEY,
     ] {
-        let _: usize = conn.del(key).await?;
+        let _: usize = conn.del(redis_ns::key(key)).await?;
     }
     Ok(())
 }
@@ -1264,10 +1301,7 @@ async fn instruments_all_lazy_syncs_from_binance_exchange_info_and_preserves_str
         assert!(btc_before.is_streaming);
 
         // First call with all=true & missing synced marker triggers 1 Binance exchangeInfo request.
-        let res = app
-            .get("/api/v1/instruments?all=true&q=WIF")
-            .acting_as(&user)
-            .await;
+        let res = app.get("/api/v1/instruments?all=true&q=WIF").acting_as(&user).await;
         res.assert_ok()
             .assert_json_path("success", true)
             .assert_json_path("data.instruments.0.ticker", "WIFUSDT")
@@ -1312,15 +1346,12 @@ async fn instruments_all_lazy_syncs_from_binance_exchange_info_and_preserves_str
 
         let ttl: i64 = redis::default_connection()?
             .command("TTL")
-            .arg(BINANCE_SYNCED_MARKER_KEY)
+            .arg(redis_ns::key(BINANCE_SYNCED_MARKER_KEY))
             .await?;
         assert!(ttl > 0 && ttl <= 86_400, "unexpected synced marker ttl: {ttl}");
 
         // Second call hits Redis synced marker and triggers 0 additional mock calls.
-        let res2 = app
-            .get("/api/v1/instruments?all=true&q=WIF")
-            .acting_as(&user)
-            .await;
+        let res2 = app.get("/api/v1/instruments?all=true&q=WIF").acting_as(&user).await;
         res2.assert_ok()
             .assert_json_path("data.instruments.0.ticker", "WIFUSDT");
 
@@ -1360,7 +1391,7 @@ async fn instruments_all_lazy_syncs_from_binance_exchange_info_and_preserves_str
             let conn = redis::default_connection()?;
             let _: () = conn
                 .command("SET")
-                .arg(BINANCE_SYNCED_MARKER_KEY)
+                .arg(redis_ns::key(BINANCE_SYNCED_MARKER_KEY))
                 .arg("1")
                 .arg("EX")
                 .arg(3600_u64)
@@ -1416,10 +1447,7 @@ async fn instruments_all_lazy_syncs_from_binance_exchange_info_and_preserves_str
             let user = User::factory().create().await?;
 
             // Binance 500 must degrade gracefully to local DB without returning 500 to client.
-            let fallback_res = err_app
-                .get("/api/v1/instruments?all=true&q=BTC")
-                .acting_as(&user)
-                .await;
+            let fallback_res = err_app.get("/api/v1/instruments?all=true&q=BTC").acting_as(&user).await;
             fallback_res
                 .assert_ok()
                 .assert_json_path("success", true)
@@ -1509,10 +1537,7 @@ async fn instruments_all_lazy_syncs_from_binance_exchange_info_and_preserves_str
             clear_instrument_sync_redis_keys().await?;
             let user = User::factory().create().await?;
 
-            let res = chart_sync_app
-                .get("/chart?symbol=aptusdt")
-                .acting_as(&user)
-                .await;
+            let res = chart_sync_app.get("/chart?symbol=aptusdt").acting_as(&user).await;
             let apt = Instrument::query()
                 .filter(Instrument::ticker.eq("APTUSDT"))
                 .first_or_fail()
@@ -1567,5 +1592,288 @@ async fn instruments_default_without_all_does_not_trigger_sync() -> laravel::Res
     .await?;
 
     server.verify().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn candles_endpoint_handles_extreme_to_timestamp_without_overflow_and_caps_1m_pages() -> laravel::Result<()> {
+    let server = MockServer::start().await;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs() as i64;
+    let base_secs = (now_secs - 5 * 86_400).div_euclid(60) * 60;
+
+    // Return a full 1500-row page on each call to exercise the M1 hydration page cap.
+    let full_page: Vec<serde_json::Value> = (0..1500_i64)
+        .map(|i| {
+            let open_ms = (base_secs + i * 60) * 1_000;
+            kline_row(open_ms, open_ms + 59_999, "100", "105", "99", "102", "1")
+        })
+        .collect();
+
+    Mock::given(method("GET"))
+        .and(path("/fapi/v1/klines"))
+        .and(query_param("interval", "1m"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(full_page))
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let app = app::testing::configure()
+        .with_env("BINANCE_FAPI_URL", server.uri())
+        .create();
+
+    app.scope(async || {
+        let user = User::factory().create().await?;
+        let instrument = Instrument::factory().binance().streaming().create().await?;
+
+        // Extreme i64::MAX `to` timestamp must not panic or overflow.
+        app.get(format!(
+            "/api/v1/candles?instrument_id={}&tf=1m&to={}&limit=10",
+            instrument.id,
+            i64::MAX
+        ))
+        .acting_as(&user)
+        .await
+        .assert_status(200);
+
+        // Wide M1 hydration range (>3000 minutes) must cap outbound Binance REST pages at MAX_1M_HYDRATION_REQUESTS (3).
+        let to_ts = base_secs + 6_000 * 60;
+        app.get(format!(
+            "/api/v1/candles?instrument_id={}&tf=1m&to={to_ts}&limit=1000",
+            instrument.id
+        ))
+        .acting_as(&user)
+        .await
+        .assert_status(200);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    server.verify().await;
+    Ok(())
+}
+
+async fn create_test_trade_with_targets(
+    user: &User,
+    account: &ExchangeAccount,
+    instrument: &Instrument,
+    status: &str,
+    targets: &[(i16, &str, &str)],
+) -> laravel::Result<Trade> {
+    let signal = Signal::factory()
+        .for_(Signal::user, user)
+        .for_(Signal::instrument, instrument)
+        .create()
+        .await?;
+
+    let status_owned = status.to_owned();
+    let trade = Trade::factory()
+        .for_(Trade::user, user)
+        .for_(Trade::signal, &signal)
+        .for_(Trade::exchange_account, account)
+        .for_(Trade::instrument, instrument)
+        .state(move |t, _| t.status(status_owned.clone()))
+        .create()
+        .await?;
+
+    for &(idx, price, alloc) in targets {
+        TradeTarget::create()
+            .id(Uuid::new_v4())
+            .trade_id(trade.id)
+            .target_index(idx)
+            .target_price(db_dec(price))
+            .allocation_pct(db_dec(alloc))
+            .sl_action_on_hit("NONE")
+            .await?;
+    }
+
+    Ok(trade)
+}
+
+#[tokio::test]
+async fn trades_api_filters_by_instrument_batch_loads_sorted_targets_and_enforces_tenant_isolation()
+-> laravel::Result<()> {
+    let app = app::testing::create();
+
+    app.scope(async || {
+        let user_a = User::factory().create().await?;
+        let user_b = User::factory().create().await?;
+        let user_c = User::factory().create().await?;
+
+        let account_a = ExchangeAccount::factory()
+            .for_(ExchangeAccount::user, &user_a)
+            .default_account()
+            .create()
+            .await?;
+        let account_b = ExchangeAccount::factory()
+            .for_(ExchangeAccount::user, &user_b)
+            .default_account()
+            .create()
+            .await?;
+
+        let instrument_x = Instrument::factory().binance().streaming().create().await?;
+        let instrument_y = Instrument::factory().binance().streaming().create().await?;
+
+        // Insert targets out of order (3, 1, 2) to verify target_index ASC ordering.
+        let trade_open_x = create_test_trade_with_targets(
+            &user_a,
+            &account_a,
+            &instrument_x,
+            "OPEN",
+            &[
+                (3, "101000.00", "20.00"),
+                (1, "97000.00", "50.00"),
+                (2, "99000.00", "30.00"),
+            ],
+        )
+        .await?;
+
+        let trade_waiting_x = create_test_trade_with_targets(
+            &user_a,
+            &account_a,
+            &instrument_x,
+            "WAITING_ENTRY",
+            &[(1, "98000.00", "100.00")],
+        )
+        .await?;
+
+        let _trade_closed_x = create_test_trade_with_targets(
+            &user_a,
+            &account_a,
+            &instrument_x,
+            "CLOSED",
+            &[(1, "97000.00", "100.00")],
+        )
+        .await?;
+
+        let _trade_open_y =
+            create_test_trade_with_targets(&user_a, &account_a, &instrument_y, "OPEN", &[(1, "3200.00", "100.00")])
+                .await?;
+
+        let other_trade_open_x =
+            create_test_trade_with_targets(&user_b, &account_b, &instrument_x, "OPEN", &[(1, "96500.00", "100.00")])
+                .await?;
+
+        // (a) Active trades for user_a on instrument_x with include_targets=true.
+        let res = app
+            .get(format!(
+                "/api/v1/trades?status=ACTIVE&instrument_id={}&include_targets=true",
+                instrument_x.id
+            ))
+            .acting_as(&user_a)
+            .await;
+        res.assert_status(200).assert_json_path("success", true);
+
+        let body = res.json();
+        let items = body["data"].as_array().expect("data array");
+        assert_eq!(items.len(), 2);
+
+        let open_id = trade_open_x.id.to_string();
+        let waiting_id = trade_waiting_x.id.to_string();
+        let other_id = other_trade_open_x.id.to_string();
+
+        let returned_ids: Vec<&str> = items
+            .iter()
+            .map(|item| item["id"].as_str().expect("trade id"))
+            .collect();
+        assert!(returned_ids.contains(&open_id.as_str()));
+        assert!(returned_ids.contains(&waiting_id.as_str()));
+        assert!(!returned_ids.contains(&other_id.as_str()));
+
+        let open_dto = items
+            .iter()
+            .find(|item| item["id"] == json!(open_id))
+            .expect("open trade present");
+        let open_targets = open_dto["targets"].as_array().expect("targets array present");
+        let indices: Vec<i64> = open_targets
+            .iter()
+            .map(|t| t["target_index"].as_i64().expect("target_index"))
+            .collect();
+        assert_eq!(indices, vec![1, 2, 3]);
+        assert_eq!(
+            dec(open_targets[0]["target_price"].as_str().expect("tp1 price")),
+            dec("97000.00")
+        );
+        assert_eq!(
+            dec(open_targets[1]["target_price"].as_str().expect("tp2 price")),
+            dec("99000.00")
+        );
+        assert_eq!(
+            dec(open_targets[2]["target_price"].as_str().expect("tp3 price")),
+            dec("101000.00")
+        );
+
+        let waiting_dto = items
+            .iter()
+            .find(|item| item["id"] == json!(waiting_id))
+            .expect("waiting trade present");
+        let waiting_targets = waiting_dto["targets"].as_array().expect("waiting targets");
+        assert_eq!(waiting_targets.len(), 1);
+        assert_eq!(waiting_targets[0]["target_index"], json!(1));
+
+        // (b) Cross-tenant isolation: user_b only sees their own active trade on instrument_x.
+        let res_b = app
+            .get(format!(
+                "/api/v1/trades?status=ACTIVE&instrument_id={}&include_targets=true",
+                instrument_x.id
+            ))
+            .acting_as(&user_b)
+            .await;
+        res_b.assert_status(200).assert_json_path("success", true);
+        let items_b = res_b.json()["data"].as_array().expect("user_b data array").clone();
+        assert_eq!(items_b.len(), 1);
+        assert_eq!(items_b[0]["id"], json!(other_id));
+
+        // Empty result set with include_targets=true must succeed cleanly without querying empty IN().
+        let res_c = app
+            .get(format!(
+                "/api/v1/trades?status=ACTIVE&instrument_id={}&include_targets=true",
+                instrument_x.id
+            ))
+            .acting_as(&user_c)
+            .await;
+        res_c.assert_status(200).assert_json_path("success", true);
+        assert_eq!(res_c.json()["data"].as_array().expect("user_c data").len(), 0);
+
+        // (c) Omitting include_targets (and explicit include_targets=false) omits targets key from JSON.
+        let res_omit = app
+            .get(format!(
+                "/api/v1/trades?status=ACTIVE&instrument_id={}",
+                instrument_x.id
+            ))
+            .acting_as(&user_a)
+            .await;
+        res_omit.assert_status(200).assert_json_path("success", true);
+        for item in res_omit.json()["data"].as_array().expect("omit data array") {
+            let obj = item.as_object().expect("trade object");
+            assert!(
+                !obj.contains_key("targets"),
+                "targets key must be omitted when include_targets is not set"
+            );
+        }
+
+        let res_false = app
+            .get(format!(
+                "/api/v1/trades?status=ACTIVE&instrument_id={}&include_targets=false",
+                instrument_x.id
+            ))
+            .acting_as(&user_a)
+            .await;
+        res_false.assert_status(200).assert_json_path("success", true);
+        for item in res_false.json()["data"].as_array().expect("false data array") {
+            let obj = item.as_object().expect("trade object");
+            assert!(
+                !obj.contains_key("targets"),
+                "targets key must be omitted when include_targets=false"
+            );
+        }
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
     Ok(())
 }

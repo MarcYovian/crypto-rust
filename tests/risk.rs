@@ -1,6 +1,7 @@
 use app::actions::risk::{compute_loss_pct, record_realized_loss};
 use app::models::{DailyRiskLedger, ExchangeAccount, TradeEvent, User, UserTradingProfile};
 use app::services::redis_risk;
+use laravel::model::update;
 use laravel::numeric::Decimal;
 use laravel::str::Uuid;
 use laravel::testing::prelude::*;
@@ -113,14 +114,14 @@ async fn api_risk_status_returns_user_accounts_and_filters_cross_tenant(app: App
         .assert_json_path("data.risk_statuses.0.cumulative_loss_pct", "0");
 
     let filtered = app
-        .get(&format!("/api/v1/risk/status?exchange_account_id={}", account1.id))
+        .get(format!("/api/v1/risk/status?exchange_account_id={}", account1.id))
         .acting_as(&user)
         .await;
     filtered
         .assert_status(200)
         .assert_json_path("data.risk_statuses.0.exchange_account_id", account1.id.to_string());
 
-    app.get(&format!("/api/v1/risk/status?exchange_account_id={}", other_account.id))
+    app.get(format!("/api/v1/risk/status?exchange_account_id={}", other_account.id))
         .acting_as(&user)
         .await
         .assert_status(404);
@@ -434,12 +435,12 @@ async fn api_users_audit_logs_returns_only_authenticated_user_events(app: Applic
         .expect("cred2 id")
         .to_owned();
 
-    app.post(&format!("/api/v1/users/credentials/{cred2_id}/default"))
+    app.post(format!("/api/v1/users/credentials/{cred2_id}/default"))
         .acting_as(&user)
         .await
         .assert_status(200);
 
-    app.delete(&format!("/api/v1/users/credentials/{cred1_id}"))
+    app.delete(format!("/api/v1/users/credentials/{cred1_id}"))
         .acting_as(&user)
         .await
         .assert_status(200);
@@ -469,5 +470,128 @@ async fn api_users_audit_logs_returns_only_authenticated_user_events(app: Applic
     assert!(event_types.contains(&"CREDENTIAL_DEFAULT_CHANGED"));
     assert!(event_types.contains(&"CREDENTIAL_SHREDDED"));
 
+    Ok(())
+}
+
+#[laravel::test]
+async fn web_reset_circuit_breaker_enforces_cross_user_404_without_unlocking(app: Application) -> laravel::Result<()> {
+    let owner = User::factory().create().await?;
+    let intruder = User::factory().create().await?;
+
+    UserTradingProfile::factory()
+        .for_(UserTradingProfile::user, &owner)
+        .create()
+        .await?;
+    UserTradingProfile::factory()
+        .for_(UserTradingProfile::user, &intruder)
+        .create()
+        .await?;
+
+    let owner_account = ExchangeAccount::factory()
+        .for_(ExchangeAccount::user, &owner)
+        .default_account()
+        .create()
+        .await?;
+
+    redis_risk::clear_circuit_breaker_data(owner_account.id).await?;
+    record_realized_loss(owner.id, owner_account.id, dec("60.00"), dec("1000.00"), dec("5.00")).await?;
+    assert!(redis_risk::is_circuit_breaker_locked(owner_account.id).await?);
+
+    app.post("/risk/circuit-breaker-resets")
+        .acting_as(&intruder)
+        .from("/risk")
+        .form(json!({
+            "exchange_account_id": owner_account.id,
+            "confirm": true,
+            "reason": "Cross tenant web reset attempt",
+        }))
+        .await
+        .assert_status(404);
+
+    let owner_account_after = ExchangeAccount::find_or_fail(owner_account.id).await?;
+    assert_eq!(owner_account_after.circuit_breaker_status, "LOCKED");
+    assert!(redis_risk::is_circuit_breaker_locked(owner_account.id).await?);
+
+    let reset_events = TradeEvent::query()
+        .filter(
+            TradeEvent::exchange_account_id.eq(owner_account.id) & TradeEvent::event_type.eq("CIRCUIT_BREAKER_RESET"),
+        )
+        .count()
+        .await?;
+    assert_eq!(reset_events, 0);
+
+    redis_risk::clear_circuit_breaker_data(owner_account.id).await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn api_reset_circuit_breaker_returns_409_bot_paused_when_paused(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let other_user = User::factory().create().await?;
+
+    let mut profile = UserTradingProfile::factory()
+        .for_(UserTradingProfile::user, &user)
+        .paused()
+        .create()
+        .await?;
+
+    let account = ExchangeAccount::factory()
+        .for_(ExchangeAccount::user, &user)
+        .default_account()
+        .create()
+        .await?;
+    let other_account = ExchangeAccount::factory()
+        .for_(ExchangeAccount::user, &other_user)
+        .default_account()
+        .create()
+        .await?;
+
+    redis_risk::clear_circuit_breaker_data(account.id).await?;
+    record_realized_loss(user.id, account.id, dec("60.00"), dec("1000.00"), dec("5.00")).await?;
+    assert!(redis_risk::is_circuit_breaker_locked(account.id).await?);
+
+    // Cross-tenant check still wins with 404 even when the caller's bot is paused
+    app.post("/api/v1/risk/reset-circuit-breaker")
+        .acting_as(&user)
+        .json(json!({
+            "exchange_account_id": other_account.id,
+            "confirm": true,
+            "reason": "Cross tenant while paused",
+        }))
+        .await
+        .assert_status(404);
+
+    // Own account reset is blocked with 409 BOT_PAUSED while is_bot_paused = true
+    app.post("/api/v1/risk/reset-circuit-breaker")
+        .acting_as(&user)
+        .json(json!({
+            "exchange_account_id": account.id,
+            "confirm": true,
+            "reason": "Attempt while bot paused",
+        }))
+        .await
+        .assert_status(409)
+        .assert_json_path("success", false)
+        .assert_json_path("error.code", "BOT_PAUSED");
+
+    let locked_after = ExchangeAccount::find_or_fail(account.id).await?;
+    assert_eq!(locked_after.circuit_breaker_status, "LOCKED");
+    assert!(redis_risk::is_circuit_breaker_locked(account.id).await?);
+
+    // Unpausing allows circuit breaker reset to succeed
+    update!(profile { is_bot_paused: false }).await?;
+    app.post("/api/v1/risk/reset-circuit-breaker")
+        .acting_as(&user)
+        .json(json!({
+            "exchange_account_id": account.id,
+            "confirm": true,
+            "reason": "Resume and reset",
+        }))
+        .await
+        .assert_status(200)
+        .assert_json_path("success", true)
+        .assert_json_path("data.risk_status.circuit_breaker_status", "NORMAL");
+
+    redis_risk::clear_circuit_breaker_data(account.id).await?;
     Ok(())
 }

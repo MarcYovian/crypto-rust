@@ -813,3 +813,77 @@ pub enum NormalizedStreamEvent {
     },
     StreamExpired,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum IncomeType {
+    RealizedPnl,
+    Commission,
+    FundingFee,
+    Transfer,
+    WelcomeBonus,
+    InsuranceClear,
+    Other(String),
+}
+
+impl IncomeType {
+    #[must_use]
+    pub fn as_binance_str(&self) -> &str {
+        match self {
+            Self::RealizedPnl => "REALIZED_PNL",
+            Self::Commission => "COMMISSION",
+            Self::FundingFee => "FUNDING_FEE",
+            Self::Transfer => "TRANSFER",
+            Self::WelcomeBonus => "WELCOME_BONUS",
+            Self::InsuranceClear => "INSURANCE_CLEAR",
+            Self::Other(raw) => raw.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for IncomeType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_binance_str())
+    }
+}
+
+impl FromStr for IncomeType {
+    type Err = ExchangeError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let normalized = value.trim().to_ascii_uppercase();
+        if normalized.is_empty() {
+            return Err(ExchangeError::UpstreamError("Empty incomeType".to_owned()));
+        }
+        Ok(match normalized.as_str() {
+            "REALIZED_PNL" => Self::RealizedPnl,
+            "COMMISSION" => Self::Commission,
+            "FUNDING_FEE" => Self::FundingFee,
+            "TRANSFER" => Self::Transfer,
+            "WELCOME_BONUS" => Self::WelcomeBonus,
+            "INSURANCE_CLEAR" => Self::InsuranceClear,
+            _ => Self::Other(normalized),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncomeHistoryRequest {
+    pub symbol: Option<String>,
+    pub income_type: Option<IncomeType>,
+    pub start_time_ms: Option<i64>,
+    pub end_time_ms: Option<i64>,
+    pub limit: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncomeRecord {
+    pub symbol: String,
+    pub income_type: IncomeType,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub income: Decimal,
+    pub asset: String,
+    pub info: String,
+    pub time_ms: i64,
+    pub tran_id: Option<String>,
+}

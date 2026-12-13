@@ -5,14 +5,24 @@ use laravel::redis;
 use laravel::task;
 use serde_json::{Map, Value};
 
+use crate::services::redis_ns;
+
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub fn publish_trade_update(user_id: u64, payload: Value) {
-    publish_user_event(&format!("trade:user:{user_id}"), "trade_update", payload);
+    publish_user_event(
+        &redis_ns::channel(&format!("trade:user:{user_id}")),
+        "trade_update",
+        payload,
+    );
 }
 
 pub fn publish_risk_update(user_id: u64, payload: Value) {
-    publish_user_event(&format!("risk:user:{user_id}"), "risk_update", payload);
+    publish_user_event(
+        &redis_ns::channel(&format!("risk:user:{user_id}")),
+        "risk_update",
+        payload,
+    );
 }
 
 fn publish_user_event(channel: &str, event_type: &str, payload: Value) {
@@ -21,7 +31,7 @@ fn publish_user_event(channel: &str, event_type: &str, payload: Value) {
     }
 
     let message = build_frame(event_type, payload).to_string();
-    let channel = channel.to_owned();
+    let channel = redis_ns::channel(channel);
 
     if let Err(err) = task::background(async move {
         let result = tokio::time::timeout(PUBLISH_TIMEOUT, async {

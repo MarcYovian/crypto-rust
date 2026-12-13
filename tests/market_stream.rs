@@ -9,6 +9,7 @@ use app::services::binance_market_stream::{
     load_active_binance_instruments, notify_stream_subscribe, upsert_candles_1m, warmup_aggregators,
 };
 use app::services::kline_aggregator::{CandleBar, ChartTimeframe, MultiTfAggregator};
+use app::services::redis_ns;
 use laravel::db;
 use laravel::numeric::Decimal as DbDecimal;
 use laravel::redis::{self, Commands};
@@ -96,7 +97,7 @@ async fn binance_stream_db_warmup_redis_hot_path_and_cold_path_work(_app: Applic
     assert!(!m5_warm.is_closed);
 
     // Subscribe to Redis Pub/Sub channel before triggering hot-path WS frame
-    let channel_5m = format!("candle:{ticker}:5m");
+    let channel_5m = redis_ns::channel(&format!("candle:{ticker}:5m"));
     let mut sub = redis::default_connection()?.subscribe(&channel_5m).await?;
 
     let mut by_ticker = HashMap::new();
@@ -144,12 +145,12 @@ async fn binance_stream_db_warmup_redis_hot_path_and_cold_path_work(_app: Applic
     assert_eq!(pub_json["is_closed"], false);
 
     for tf in ChartTimeframe::ALL {
-        let live_key = format!("live:{ticker}:{}", tf.as_str());
+        let live_key = redis_ns::key(&format!("live:{ticker}:{}", tf.as_str()));
         let ttl: i64 = redis::default_connection()?.command("TTL").arg(&live_key).await?;
         assert!(ttl > 0 && ttl <= 300, "unexpected ttl for {live_key}: {ttl}");
     }
 
-    let live_key_5m = format!("live:{ticker}:5m");
+    let live_key_5m = redis_ns::key(&format!("live:{ticker}:5m"));
     let cached_5m: serde_json::Value =
         serde_json::from_str(&redis::get(&live_key_5m).await?.expect("live:ticker:5m key must exist"))?;
     assert_eq!(
@@ -207,7 +208,7 @@ async fn binance_stream_db_warmup_redis_hot_path_and_cold_path_work(_app: Applic
     // Clean up test keys from Redis
     let keys: Vec<String> = ChartTimeframe::ALL
         .iter()
-        .map(|tf| format!("live:{ticker}:{}", tf.as_str()))
+        .map(|tf| redis_ns::key(&format!("live:{ticker}:{}", tf.as_str())))
         .collect();
     let mut conn = redis::default_connection()?;
     for key in &keys {
@@ -427,13 +428,13 @@ async fn ticker_ws_frame_merges_mark_price_filters_active_and_publishes_to_redis
     active_symbols.insert("TESTTICKERUSDT".to_owned());
     let mut mark_prices: HashMap<String, MarkPriceInfo> = HashMap::new();
 
-    let ticker_key = "ticker:TESTTICKERUSDT";
-    let ignored_key = "ticker:IGNOREDUSDT";
+    let ticker_key = redis_ns::key("ticker:TESTTICKERUSDT");
+    let ignored_key = redis_ns::key("ticker:IGNOREDUSDT");
     let mut conn = redis::default_connection()?;
-    let _: usize = conn.del(ticker_key).await?;
-    let _: usize = conn.del(ignored_key).await?;
+    let _: usize = conn.del(&ticker_key).await?;
+    let _: usize = conn.del(&ignored_key).await?;
 
-    let mut sub = redis::default_connection()?.subscribe(ticker_key).await?;
+    let mut sub = redis::default_connection()?.subscribe(&ticker_key).await?;
 
     // 1. Feed !markPrice@arr@1s (including a delivery contract with empty funding rate)
     let mark_frame = serde_json::json!({
@@ -511,17 +512,17 @@ async fn ticker_ws_frame_merges_mark_price_filters_active_and_publishes_to_redis
     assert_eq!(pub_snapshot.next_funding_time, Some(1_767_600_000_000));
     assert_eq!(pub_snapshot.updated_at, 1_767_571_205);
 
-    let ttl: i64 = conn.command("TTL").arg(ticker_key).await?;
+    let ttl: i64 = conn.command("TTL").arg(&ticker_key).await?;
     assert!(ttl > 0 && ttl <= 300, "unexpected ticker ttl: {ttl}");
 
-    let cached_raw = redis::get(ticker_key)
+    let cached_raw = redis::get(&ticker_key)
         .await?
         .expect("ticker key must be cached in Redis");
     let cached: TickerSnapshot = serde_json::from_str(&cached_raw)?;
     assert_eq!(cached, pub_snapshot);
-    assert!(redis::get(ignored_key).await?.is_none());
+    assert!(redis::get(&ignored_key).await?.is_none());
 
-    let _: usize = conn.del(ticker_key).await?;
+    let _: usize = conn.del(&ticker_key).await?;
 
     Ok(())
 }
@@ -531,7 +532,7 @@ async fn dynamic_subscribe_payload_and_notification_roundtrip(_app: Application)
     assert_eq!(STREAM_SUBSCRIBE_CHANNEL, "market:stream:subscribe");
 
     let mut sub = redis::default_connection()?
-        .subscribe(STREAM_SUBSCRIBE_CHANNEL)
+        .subscribe(redis_ns::channel(STREAM_SUBSCRIBE_CHANNEL))
         .await?;
 
     notify_stream_subscribe(9876).await?;

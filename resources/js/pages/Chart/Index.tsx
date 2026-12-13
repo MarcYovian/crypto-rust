@@ -15,6 +15,7 @@ import TradingChart from '@/components/chart/TradingChart';
 import type { TradingChartHandle } from '@/components/chart/TradingChart';
 import { useChartShortcuts } from '@/hooks/useChartShortcuts';
 import TerminalShell from '@/layouts/TerminalShell';
+import { getVisibleActiveTrades } from '@/lib/chart/positionLines';
 import { getBrowserTimeZone } from '@/lib/chart/transforms';
 import { useDrawingStore } from '@/lib/drawings/useDrawingStore';
 import { INDICATOR_REGISTRY, normalizeIndicatorPaneIndices } from '@/lib/indicators/registry';
@@ -35,6 +36,7 @@ import type {
     RawCandleBar,
     ScaleMode,
     TickerSnapshotDto,
+    TradeSummaryDto,
     TriggeredAlertEvent,
     WatchlistColor,
     WatchlistDto,
@@ -278,6 +280,7 @@ export default function ChartIndex({
     const [alerts, setAlerts] = useState<PriceAlertDto[]>([]);
     const [loadingAlerts, setLoadingAlerts] = useState<boolean>(true);
     const [alertToasts, setAlertToasts] = useState<TriggeredAlertEvent[]>([]);
+    const [activeTrades, setActiveTrades] = useState<TradeSummaryDto[]>([]);
 
     // Bar Replay state
     const [replayActive, setReplayActive] = useState<boolean>(false);
@@ -298,6 +301,10 @@ export default function ChartIndex({
     const subscribedTickersRef = useRef<Set<string>>(new Set());
     const replayActiveRef = useRef<boolean>(replayActive);
     replayActiveRef.current = replayActive;
+    const currentInstrumentIdRef = useRef<number | null>(selectedInstrument?.id ?? null);
+    currentInstrumentIdRef.current = selectedInstrument?.id ?? null;
+    const tradeUpdateTimerRef = useRef<number | null>(null);
+    const tradeUpdateAbortRef = useRef<AbortController | null>(null);
 
     const activeWatchlist = useMemo(
         () => watchlists.find((wl) => wl.id === activeWatchlistId) ?? watchlists[0] ?? null,
@@ -504,6 +511,48 @@ export default function ChartIndex({
         void loadStats();
         return () => controller.abort();
     }, [selectedInstrument?.id]);
+
+    const fetchActiveTrades = useCallback(async (instrumentId: number, signal: AbortSignal) => {
+        try {
+            const res = await fetch(
+                `/api/v1/trades?status=ACTIVE&instrument_id=${instrumentId}&include_targets=true&limit=50`,
+                {
+                    headers: { Accept: 'application/json' },
+                    credentials: 'same-origin',
+                    signal,
+                },
+            );
+            if (!res.ok) return;
+
+            const payload = (await res.json()) as ApiSuccessEnvelope<TradeSummaryDto[]>;
+            if (!signal.aborted && currentInstrumentIdRef.current === instrumentId && Array.isArray(payload.data)) {
+                setActiveTrades(payload.data);
+            }
+        } catch {
+            // Ignore abort or transient fetch errors
+        }
+    }, []);
+
+    // Fetch active trades for the selected instrument (aborted on symbol switch)
+    useEffect(() => {
+        if (tradeUpdateTimerRef.current !== null) {
+            window.clearTimeout(tradeUpdateTimerRef.current);
+            tradeUpdateTimerRef.current = null;
+        }
+        tradeUpdateAbortRef.current?.abort();
+        tradeUpdateAbortRef.current = null;
+
+        if (!selectedInstrument) {
+            setActiveTrades([]);
+            return;
+        }
+
+        const controller = new AbortController();
+        setActiveTrades([]);
+        void fetchActiveTrades(selectedInstrument.id, controller.signal);
+
+        return () => controller.abort();
+    }, [selectedInstrument?.id, fetchActiveTrades]);
 
     // Auto-clear toast
     useEffect(() => {
@@ -757,6 +806,23 @@ export default function ChartIndex({
                         return;
                     }
 
+                    if (raw.type === 'trade_update') {
+                        if (currentInstrumentIdRef.current === null) return;
+                        if (tradeUpdateTimerRef.current !== null) {
+                            window.clearTimeout(tradeUpdateTimerRef.current);
+                        }
+                        tradeUpdateTimerRef.current = window.setTimeout(() => {
+                            tradeUpdateTimerRef.current = null;
+                            const activeId = currentInstrumentIdRef.current;
+                            if (activeId === null) return;
+                            tradeUpdateAbortRef.current?.abort();
+                            const controller = new AbortController();
+                            tradeUpdateAbortRef.current = controller;
+                            void fetchActiveTrades(activeId, controller.signal);
+                        }, 250);
+                        return;
+                    }
+
                     if ('last_price' in raw && 'symbol' in raw && typeof raw.symbol === 'string') {
                         const snap = raw as unknown as TickerSnapshotDto;
                         const key = snap.symbol.toUpperCase();
@@ -792,12 +858,18 @@ export default function ChartIndex({
             if (reconnectTimer !== null) {
                 window.clearTimeout(reconnectTimer);
             }
+            if (tradeUpdateTimerRef.current !== null) {
+                window.clearTimeout(tradeUpdateTimerRef.current);
+                tradeUpdateTimerRef.current = null;
+            }
+            tradeUpdateAbortRef.current?.abort();
+            tradeUpdateAbortRef.current = null;
             if (wsRef.current) {
                 wsRef.current.close();
                 wsRef.current = null;
             }
         };
-    }, []);
+    }, [fetchActiveTrades]);
 
     // Manage WebSocket subscription when symbol or timeframe changes
     useEffect(() => {
@@ -912,6 +984,10 @@ export default function ChartIndex({
 
     const handleToggleCountdown = useCallback(() => {
         setSettings((prev) => ({ ...prev, showCountdown: !prev.showCountdown }));
+    }, []);
+
+    const handleTogglePositions = useCallback(() => {
+        setSettings((prev) => ({ ...prev, showPositions: !prev.showPositions }));
     }, []);
 
     const handleToggleLogScale = useCallback(() => {
@@ -1033,6 +1109,7 @@ export default function ChartIndex({
                 magnetMode: settings.magnetMode,
                 showGrid: settings.showGrid,
                 showCountdown: settings.showCountdown,
+                showPositions: settings.showPositions,
                 timezone: settings.timezone,
             },
             indicators: normalizedIndicators.map((ind, idx) => ({
@@ -1210,6 +1287,10 @@ export default function ChartIndex({
 
     const activeIndicatorCount = useMemo(() => indicators.filter((ind) => ind.is_visible).length, [indicators]);
     const activeAlertCount = useMemo(() => alerts.filter((a) => a.is_active).length, [alerts]);
+    const activePositionCount = useMemo(
+        () => (selectedInstrument ? getVisibleActiveTrades(activeTrades, selectedInstrument.id).length : 0),
+        [activeTrades, selectedInstrument],
+    );
 
     const currentPriceForAlert = useMemo(() => {
         if (liveTick) return liveTick.close;
@@ -1362,6 +1443,7 @@ export default function ChartIndex({
             showGrid={settings.showGrid}
             magnetMode={settings.magnetMode}
             showCountdown={settings.showCountdown}
+            showPositions={settings.showPositions}
             layoutName={layoutName}
             savedLayouts={savedLayouts}
             activeLayoutId={activeLayoutId}
@@ -1371,6 +1453,7 @@ export default function ChartIndex({
             rightPanelOpen={rightPanelOpen}
             replayActive={replayActive}
             activeAlertCount={activeAlertCount}
+            activePositionCount={activePositionCount}
             onOpenDrawer={() => setDrawerOpen(true)}
             onOpenSymbolModal={() => setSymbolModalOpen(true)}
             onChangeTimeframe={setTimeframe}
@@ -1385,6 +1468,7 @@ export default function ChartIndex({
             onToggleGrid={handleToggleGrid}
             onToggleMagnet={handleToggleMagnet}
             onToggleCountdown={handleToggleCountdown}
+            onTogglePositions={handleTogglePositions}
             onChangeLayoutName={setLayoutName}
             onNewLayout={handleNewLayout}
             onLoadLayout={handleLoadLayout}
@@ -1416,6 +1500,7 @@ export default function ChartIndex({
             bottomBar={bottomBar}
         >
             <Head title={selectedInstrument ? `${selectedInstrument.ticker} · Chart Terminal` : 'Chart Terminal'} />
+            <h1 className="sr-only">Chart Terminal</h1>
 
             {/* Floating Toast / Error Feedback */}
             {(toastMessage || errorBanner || alertToasts.length > 0) && (
@@ -1533,6 +1618,9 @@ export default function ChartIndex({
                             isLockedAll={drawingStore.isLockedAll}
                             isHiddenAll={drawingStore.isHiddenAll}
                             alerts={alerts}
+                            activeTrades={activeTrades}
+                            showPositions={settings.showPositions}
+                            replayActive={replayActive}
                             replayPickMode={replayActive && replayPickMode}
                             onPickReplayTime={handlePickReplayTime}
                             onSelectTool={drawingStore.setActiveTool}

@@ -21,6 +21,10 @@ pub async fn store(
         Err(RiskActionError::BotPaused) => {
             Ok(Redirect::back().with("error", "Trading bot is currently paused in your profile settings."))
         }
+        Err(RiskActionError::MaxConcurrentTradesReached { active, limit }) => Ok(Redirect::back().with(
+            "error",
+            format!("Maximum concurrent active trades limit ({limit}) reached ({active} active)."),
+        )),
         Err(RiskActionError::Laravel(err)) => Err(err),
     }
 }

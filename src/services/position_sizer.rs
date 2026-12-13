@@ -10,6 +10,7 @@ use crate::exchange::errors::ExchangeError;
 use crate::exchange::traits::ExchangeConnector;
 use crate::exchange::types::{ExchangeProvider, LeverageBracket, SymbolRules};
 use crate::models::{Exchange, Instrument};
+use crate::services::redis_ns;
 
 pub const SYMBOL_RULES_CACHE_TTL_SECS: i64 = 21_600;
 
@@ -73,11 +74,11 @@ pub struct PositionSizeResult {
 }
 
 pub fn symbol_rules_cache_key(provider: ExchangeProvider, symbol: &str) -> String {
-    format!(
+    redis_ns::key(&format!(
         "symbol:rules:{}:{}",
         provider.as_str(),
         symbol.trim().to_ascii_uppercase()
-    )
+    ))
 }
 
 pub fn floor_to_step(qty: Decimal, step_size: Decimal) -> Result<Decimal, PositionSizerError> {

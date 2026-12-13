@@ -1,11 +1,11 @@
 # Work Breakdown Structure (WBS), Roadmap & Sprint Plan - `crypto-rust`
 
 - **Versi Dokumen:** 1.4.0
-- **Status:** Active Execution Plan (`M1 Core`, `/chart` Phases 1-4, `M2 Exchange Connector`, `M3 Execution/Autopilot`, & `M4 Stream/Telegram/MarketData` Selesai)
-- **Target Repositori:** `/home/yann/apps/repos/crypto-rust`
-- **Legacy Baseline:** `/home/yann/apps/repos/crypto-bot-v2`
-- **Referensi Blueprint:** [PRD.md](./PRD.md) | [ARCHITECTURE.md](./ARCHITECTURE.md) | [ADR-001](./ADR-001-exchange-connector-laravel-rust.md) | [DATA_AND_API_SPEC.md](./DATA_AND_API_SPEC.md)
-- **Tanggal:** 2026-12-10
+- **Status:** Active Execution Plan (`M1-M4`, `/chart`, & `M5 Web/E2E (WBS-5.1..5.5)` Selesai; tersisa `WBS-5.6..5.8` Soak/Cutover)
+- **Target Repositori:** `crypto-rust`
+- **Legacy Baseline:** `crypto-bot-v2`
+- **Referensi Blueprint:** [PRD.md](./PRD.md) | [ARCHITECTURE.md](../ARCHITECTURE.md) | [ADR-0001](../adr/0001-exchange-connector-laravel-rust.md) | [DATA_AND_API_SPEC.md](./DATA_AND_API_SPEC.md) | [schema.sql](../contracts/schema.sql)
+- **Tanggal:** 2026-12-12
 
 ---
 
@@ -30,8 +30,8 @@ flowchart LR
     M1 --> M2["M2: Exchange Connector & Binance V3/Algo [DONE]"]
     M2 --> M3["M3: Signal, Risk, Execution & Autopilot [DONE]"]
     M3 --> M4["M4: User Stream, Reconciler & Telegram Trade Bot [DONE]"]
-    M2 -.->|"Contract-First Parallel"| M5UI["M5-FE: Signals/Trades UI [TODO]"]
-    M4 --> M5["M5: Web Integration, E2E QA & Cutover [TODO]"]
+    M2 -.->|"Contract-First Parallel"| M5UI["M5-FE: Signals/Trades/MarketData UI [DONE]"]
+    M4 --> M5["M5: Web Integration & E2E [DONE]; Soak/Cutover [PENDING]"]
     M5UI --> M5
 ```
 
@@ -43,7 +43,7 @@ flowchart LR
 | **M2** | Pluggable 3-Layer Exchange Connector Full Execution (`Binance USD-M` OpenAPI 3.0.2 V3/Algo/CM-UM), `MockConnector`, live `verify_credentials`, dan wiremock contract suite (`tests/binance_contract.rs`) | `[DONE]` | Selesai | Sprint 2 |
 | **M3** | Signal Parser & Validator, Deviation & Anti-FOMO Guard, 2% Dynamic Sizer, Order Execution + Fail-Closed SL, 50/30/20 Autopilot FSM & 24h Circuit Breaker | `[DONE]` | Selesai | Sprint 3 - 4 |
 | **M4** | Per-Tenant User Data Stream (`ALGO_UPDATE`), 60s Dual-Endpoint Reconciler, Zero-Slash Telegram Trading Flow, Market Data Funding/OI/Issues | `[DONE]` | Selesai | Sprint 4 - 5 |
-| **M5** | Perluasan `Dashboard/Index` & `AppShell`, halaman baru `Signals/`, `Trades/`, `MarketData/`, real-time `/ws` Hub trading updates, Playwright E2E QA, 48h Testnet Soak Test, Shadow Run & Cutover | `[TODO]` | 2 Minggu | Sprint 5 - 6 |
+| **M5** | Perluasan `Dashboard/Index` & `AppShell`, halaman baru `Signals/`, `Trades/`, `MarketData/`, real-time `/ws` Hub trading updates, Playwright E2E QA (`WBS-5.1..5.5` `[DONE]`), 48h Testnet Soak Test, Shadow Run & Cutover (`WBS-5.6..5.8` `[PENDING]`) | `[IN PROGRESS]` | 2 Minggu | Sprint 5 - 6 |
 | **M6+ (P2)** | Post-MVP Backlog: Bybit Linear & OKX Swap Connectors, Paper Trading Mode (`MockConnector`), Custom TP Split & DCA Laddering | `[BACKLOG]` | Post-Cutover | Sprint 7+ |
 
 ---
@@ -95,7 +95,7 @@ Legenda Track: `DevOps` (Infra/Docker), `DB` (Database/Migrations), `BE` (Rust/L
 | **WBS-3.3** | Dynamic Position Sizer (`src/services/position_sizer.rs`): ambil `totalMarginBalance` & `availableBalance`, baca filter kontrak dari `instruments` (`tick_size`, `step_size`, `min_qty`, `max_qty`, `min_notional`, `max_leverage`), kalkulasi `max_risk = equity * risk_pct / 100`, `raw_qty = max_risk / |entry - SL|`, `floor_to_step`, clamp leverage via `leverageBracket`, validasi `minQty`/`minNotional`/`required_margin`. | FR-15, NFR-PREC-01 | BE | WBS-2.5, WBS-2.6, WBS-3.1 | 1.5d | `[DONE]` |
 | **WBS-3.4** | Order Execution Action (`src/actions/execution.rs`): approval lock `lock:trade:approval:{user}:{trade}`, cek TTL 180s, setup margin/leverage (hormat pada `dualSidePosition`), submit entry dengan `client_order_id` deterministik (`CR_TRD<8>_<PURPOSE>`), penempatan Algo SL (`STOP_MARKET`, `reduceOnly=true`) segera saat `FILLED`, dan **fail-closed emergency market flatten** jika SL gagal. | FR-13, FR-16, NFR-REL-02, NFR-REL-03 | BE | WBS-3.2, WBS-3.3 | 2d | `[DONE]` |
 | **WBS-3.5** | 24/7 Autopilot Lifecycle FSM (`src/actions/lifecycle.rs`): single-writer di bawah `lock:trade:lifecycle:{trade_id}` untuk tangga `50/30/20` (sisa rounding ke TP3): TP1 hit -> market close 50% + cancel Algo SL + pasang Algo `BEP_SL` (`+/- 0.08%`); TP2 hit -> close 30% + `TRAILING_SL` di TP1; TP3 hit -> close 20% + cancel all + hitung net PnL & ROI; SL hit -> cancel all + catat loss; Emergency Close (`POST /trades/{id}/emergency-close`). | FR-18, FR-20 | BE | WBS-3.4 | 2.5d | `[DONE]` |
-| **WBS-3.6** | Multi-Tenant Risk Governance & Rolling 24h Circuit Breaker (`src/actions/risk.rs`): persistensi `daily_risk_ledgers`, Redis Sorted Set `user_losses:{user_id}`, auto-lock `CIRCUIT_BREAKER_LOCKED` saat kumulatif loss `>= daily_loss_limit_pct`, auto-unlock 24h cooldown, dan manual reset dengan `confirm: true` + audit `CIRCUIT_BREAKER_RESET`. | FR-21, FR-22 | BE | WBS-1.5, WBS-3.5 | 1.5d | `[DONE]` |
+| **WBS-3.6** | Multi-Tenant Risk Governance & Rolling 24h Circuit Breaker (`src/actions/risk.rs`): persistensi `daily_risk_ledgers`, Redis Sorted Set `user_losses:{exchange_account_id}`, auto-lock `exchange_accounts.circuit_breaker_status = 'LOCKED'` saat kumulatif loss `>= daily_loss_limit_pct`, auto-unlock 24h cooldown, dan manual reset dengan `confirm: true` + audit `CIRCUIT_BREAKER_RESET`. | FR-21, FR-22 | BE | WBS-1.5, WBS-3.5 | 1.5d | `[DONE]` |
 | **WBS-3.7** | REST API Handlers Signals, Trades & Risk (`src/http/handlers/api/`): `POST /signals/parse`, `GET /signals`, `GET /trades`, `POST /trades/{id}/{approve,reject,emergency-close}`, `GET /risk/status`, `POST /risk/reset-circuit-breaker`, dan `POST /api/v1/internal/stream-events`. | FR-10..FR-22 | BE | WBS-3.1..3.6 | 1.5d | `[DONE]` |
 | **WBS-3.8** | Integration & Fault-Injection QA Suite M3 (menggunakan `MockConnector`): benchmark parser P95 `< 10ms`, simulasi double-click approval (0 order ganda), gagal placement Algo SL -> verifikasi emergency flatten 100%, siklus penuh TP1->BEP->TP2->Trail->TP3, SL hit -> trip circuit breaker -> blokir approval baru `403`. | NFR-PERF-01, NFR-REL-02, NFR-REL-03 | QA | WBS-3.4..3.7 | 2d | `[DONE]` |
 
@@ -181,10 +181,10 @@ Estimasi total eksekusi M1 - M5: **6 Sprint** (durasi 1.5 - 2 minggu per sprint,
 | **FR-18** | P0 | 24/7 Autopilot FSM `50/30/20` (TP1->BEP, TP2->Trail, TP3->Close, SL hit) di bawah lifecycle lock | M3 | WBS-3.5, WBS-3.8 | Full state-machine integration suite |
 | **FR-19** | P0 | Shared `!markPrice@arr@1s`, per-tenant User Data Stream (25m keep-alive, `< 3s` reconnect), 60s reconciler + CLI `autopilot:reconcile` | M4 | WBS-4.1, WBS-4.2, WBS-4.6 | Disconnect chaos test + 48h soak test |
 | **FR-20** | P0 | Emergency Close 100% market + cancel semua regular & algo orders (API/Web/Telegram) | M3, M5 | WBS-3.5, WBS-3.7, WBS-5.3 | Integration + Playwright E2E test |
-| **FR-21** | P0 | `daily_risk_ledgers`, Redis Sorted Set 24h rolling loss, auto-lock `CIRCUIT_BREAKER_LOCKED` | M3 | WBS-3.6, WBS-3.8 | Multi-SL cumulative loss trigger test |
+| **FR-21** | P0 | `daily_risk_ledgers`, Redis Sorted Set 24h rolling loss, auto-lock `exchange_accounts.circuit_breaker_status = 'LOCKED'` | M3 | WBS-3.6, WBS-3.8 | Multi-SL cumulative loss trigger test |
 | **FR-22** | P0 | Auto-unlock 24h cooldown + manual reset (`confirm: true`) + audit `CIRCUIT_BREAKER_RESET` | M3, M4 | WBS-3.6, WBS-4.2, WBS-5.4 | Cooldown expiry + manual reset test |
 | **FR-23** | P1 | Market data ingestion (`instruments`, `candles_1m`, `funding`, `oi`, `issues`) + REST API | M4 | WBS-1.2, WBS-4.5, WBS-4.6 | Scheduler run + gap detector test |
-| **FR-24** | P1 | Web Dashboard Inertia v3 + React 19 + Tailwind v4 (`Auth`, `Dashboard`, `Credentials`, `Risk`, `Profile` selesai; `Signals`/`Trades`/`MarketData` `[TODO M5]`) | M1 / M5 | WBS-1.7, WBS-5.1..5.5 | M1 auth/vault/risk tests + M5 Playwright E2E |
+| **FR-24** | P1 | Web Dashboard Inertia v3 + React 19 + Tailwind v4 (`Auth`, `Dashboard`, `Credentials`, `Risk`, `Profile`, `Signals`, `Trades`, `MarketData` `[DONE]`) | M1 / M5 | WBS-1.7, WBS-5.1..5.5 | M1 auth/vault/risk tests + M5 Playwright E2E |
 | **FR-25** | P1 | Real-time Web UI updates via reused Axum `/ws` Hub (`src/http/handlers/ws.rs`) + Redis Pub/Sub (`trade:user:{id}`, `risk:user:{id}`, `ticker:*`) | M5 | WBS-5.2, WBS-5.5 | `/ws` auto-subscribe auth test + live DOM update test |
 | **FR-26** | P0 | Telegram Zero-Slash Policy (`/start` saja, persistent Reply Keyboard, `[Back]`/`[Cancel]`) | M4 | WBS-4.4, WBS-4.6 | Bot state flow & callback grammar test |
 | **FR-27** | P2 | Bybit Linear & OKX Swap production connectors | M6+ | WBS-6.1 | Post-MVP contract test suite |
