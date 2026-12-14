@@ -1,8 +1,9 @@
+use app::actions::telegram_bot;
 use app::config::services::Telegram as TelegramConfig;
 use app::jobs::ProcessTelegramUpdate;
 use app::models::{
-    ExchangeAccount, ExchangeCredentialSecret, TradeEvent, User, UserTelegramIdentity, UserTelegramIdentityPolicy,
-    UserTradingProfile,
+    ExchangeAccount, ExchangeCredentialSecret, Signal, Trade, TradeEvent, User, UserTelegramIdentity,
+    UserTelegramIdentityPolicy, UserTradingProfile,
 };
 use app::services::redis_ns;
 use app::services::telegram as telegram_service;
@@ -756,6 +757,161 @@ async fn api_delete_telegram_unlinks_identity_and_records_audit(app: Application
         .acting_as(&user)
         .await
         .assert_status(404);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn telegram_bot_ingests_valid_and_forwarded_caption_signals(app: Application) -> laravel::Result<()> {
+    let _ = &app;
+    let user = User::factory().create().await?;
+    UserTradingProfile::factory()
+        .for_(UserTradingProfile::user, &user)
+        .create()
+        .await?;
+    ExchangeAccount::factory()
+        .for_(ExchangeAccount::user, &user)
+        .default_account()
+        .create()
+        .await?;
+
+    let tg_user_id = unique_tg_id();
+    let chat_id = tg_user_id + 101;
+    UserTelegramIdentity::factory()
+        .for_(UserTelegramIdentity::user, &user)
+        .state(move |identity, _| identity.telegram_user_id(tg_user_id).telegram_chat_id(chat_id))
+        .create()
+        .await?;
+
+    let direct_update = telegram_message_payload(
+        unique_update_id(),
+        tg_user_id,
+        chat_id,
+        Some("sig_trader"),
+        Some("Trader"),
+        "BTCUSDT LONG\nEntry: 95000\nSL: 93000\nTP1: 97000\nTP2: 99000\nTP3: 101000\nLeverage: 10x",
+    );
+    telegram_bot::handle_update(direct_update).await?;
+
+    let signals = Signal::query()
+        .filter(Signal::user_id.eq(user.id))
+        .order_by(Signal::created_at.asc())
+        .get()
+        .await?;
+    assert_eq!(signals.len(), 1);
+    assert_eq!(signals[0].validation_status, "VALID");
+    assert_eq!(signals[0].channel_source.as_deref(), Some("telegram"));
+    assert_eq!(signals[0].side, "LONG");
+
+    let trades = Trade::query().filter(Trade::user_id.eq(user.id)).get().await?;
+    assert_eq!(trades.len(), 1);
+    assert_eq!(trades[0].status, "PENDING_APPROVAL");
+    assert_eq!(trades[0].signal_id, signals[0].id);
+
+    let forwarded_caption_update = json!({
+        "update_id": unique_update_id(),
+        "message": {
+            "message_id": 2,
+            "from": {
+                "id": tg_user_id,
+                "is_bot": false,
+                "first_name": "Trader",
+                "username": "sig_trader",
+            },
+            "chat": {
+                "id": chat_id,
+                "type": "private",
+            },
+            "date": 1_764_880_100,
+            "caption": "ETHUSDT SHORT\nEntry: 3500\nSL: 3650\nTP1: 3300\nTP2: 3150\nTP3: 3000\nLeverage: 5x",
+            "forward_from_chat": {
+                "title": "Alpha VIP Channel",
+                "username": "AlphaVipChannel",
+            }
+        }
+    });
+    telegram_bot::handle_update(forwarded_caption_update).await?;
+
+    let all_signals = Signal::query()
+        .filter(Signal::user_id.eq(user.id))
+        .order_by(Signal::created_at.asc())
+        .get()
+        .await?;
+    assert_eq!(all_signals.len(), 2);
+    assert_eq!(all_signals[1].validation_status, "VALID");
+    assert_eq!(
+        all_signals[1].channel_source.as_deref(),
+        Some("telegram:AlphaVipChannel")
+    );
+    assert_eq!(all_signals[1].side, "SHORT");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn telegram_bot_persists_rejected_row_for_malformed_signal(app: Application) -> laravel::Result<()> {
+    let _ = &app;
+    let user = User::factory().create().await?;
+    UserTradingProfile::factory()
+        .for_(UserTradingProfile::user, &user)
+        .create()
+        .await?;
+    let tg_user_id = unique_tg_id();
+    let chat_id = tg_user_id + 102;
+    UserTelegramIdentity::factory()
+        .for_(UserTelegramIdentity::user, &user)
+        .state(move |identity, _| identity.telegram_user_id(tg_user_id).telegram_chat_id(chat_id))
+        .create()
+        .await?;
+
+    // Inverted SL/TP for LONG (SL above Entry)
+    let malformed_update = telegram_message_payload(
+        unique_update_id(),
+        tg_user_id,
+        chat_id,
+        Some("bad_sig_user"),
+        Some("BadSig"),
+        "BTCUSDT LONG\nEntry: 95000\nSL: 97000\nTP1: 99000",
+    );
+    telegram_bot::handle_update(malformed_update).await?;
+
+    let signals = Signal::query().filter(Signal::user_id.eq(user.id)).get().await?;
+    assert_eq!(signals.len(), 1);
+    assert_eq!(signals[0].validation_status, "REJECTED");
+    assert!(signals[0].rejection_reason.is_some());
+    assert_eq!(Trade::query().filter(Trade::user_id.eq(user.id)).count().await?, 0);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn telegram_bot_ignores_casual_chat_without_creating_signal(app: Application) -> laravel::Result<()> {
+    let _ = &app;
+    let user = User::factory().create().await?;
+    UserTradingProfile::factory()
+        .for_(UserTradingProfile::user, &user)
+        .create()
+        .await?;
+    let tg_user_id = unique_tg_id();
+    let chat_id = tg_user_id + 103;
+    UserTelegramIdentity::factory()
+        .for_(UserTelegramIdentity::user, &user)
+        .state(move |identity, _| identity.telegram_user_id(tg_user_id).telegram_chat_id(chat_id))
+        .create()
+        .await?;
+
+    let casual_update = telegram_message_payload(
+        unique_update_id(),
+        tg_user_id,
+        chat_id,
+        Some("casual_user"),
+        Some("Casual"),
+        "halo",
+    );
+    telegram_bot::handle_update(casual_update).await?;
+
+    assert_eq!(Signal::query().filter(Signal::user_id.eq(user.id)).count().await?, 0);
+    assert_eq!(Trade::query().filter(Trade::user_id.eq(user.id)).count().await?, 0);
 
     Ok(())
 }

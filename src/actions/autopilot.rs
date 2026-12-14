@@ -126,7 +126,7 @@ fn position_qty_for_trade(
 /// mark price crosses the stop loss and no protective order is tracked.
 pub async fn mark_price_scan(registry: &ConnectorRegistry) -> laravel::Result<usize> {
     let trades = db::query!(
-        "SELECT t.id, t.exchange_account_id, i.ticker, t.status, t.side, t.position_mode,
+        "SELECT t.id, t.exchange_account_id, t.instrument_id, i.ticker, t.side, t.position_mode,
                 t.remaining_qty, t.current_stop_loss
          FROM trades t
          JOIN instruments i ON i.id = t.instrument_id
