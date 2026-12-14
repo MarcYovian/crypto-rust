@@ -823,7 +823,7 @@ async fn telegram_bot_ingests_valid_and_forwarded_caption_signals(app: Applicati
                 "type": "private",
             },
             "date": 1_764_880_100,
-            "caption": "ETHUSDT SHORT\nEntry: 3500\nSL: 3650\nTP1: 3300\nTP2: 3150\nLeverage: 5x",
+            "caption": "ETHUSDT SHORT\nEntry: 3500\nSL: 3650\nTP1: 3300\nTP2: 3150\nTP3: 3000\nLeverage: 5x",
             "forward_from_chat": {
                 "title": "Alpha VIP Channel",
                 "username": "AlphaVipChannel",
