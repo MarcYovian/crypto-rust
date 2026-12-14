@@ -1,3 +1,4 @@
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -6,8 +7,17 @@ use serde_json::{Value, json};
 use crate::config::services::Telegram as TelegramConfig;
 
 const DEFAULT_TELEGRAM_API_BASE_URL: &str = "https://api.telegram.org";
-const SEND_MESSAGE_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const SEND_MESSAGE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_ERROR_BODY_CHARS: usize = 512;
+
+static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(SEND_MESSAGE_TIMEOUT)
+        .build()
+        .expect("valid Telegram HTTP client")
+});
 
 #[derive(Serialize)]
 struct SendMessageRequest<'a> {
@@ -169,13 +179,8 @@ pub fn reply_keyboard(rows: Vec<Vec<&str>>) -> Value {
 }
 
 async fn post_send_message(base_url: &str, bot_token: &str, chat_id: i64, text: &str) -> Result<(), String> {
-    let client = reqwest::Client::builder()
-        .timeout(SEND_MESSAGE_TIMEOUT)
-        .build()
-        .map_err(|err| sanitize_reqwest_error(err, bot_token))?;
-
     let url = format!("{}/bot{bot_token}/sendMessage", base_url.trim_end_matches('/'));
-    let response = client
+    let response = HTTP_CLIENT
         .post(&url)
         .json(&SendMessageRequest { chat_id, text })
         .send()
@@ -196,13 +201,8 @@ async fn post_send_message(base_url: &str, bot_token: &str, chat_id: i64, text: 
 }
 
 async fn call_method(base_url: &str, bot_token: &str, method: &str, payload: Value) -> Result<Option<Value>, String> {
-    let client = reqwest::Client::builder()
-        .timeout(SEND_MESSAGE_TIMEOUT)
-        .build()
-        .map_err(|err| sanitize_reqwest_error(err, bot_token))?;
-
     let url = format!("{}/bot{bot_token}/{method}", base_url.trim_end_matches('/'));
-    let response = client
+    let response = HTTP_CLIENT
         .post(&url)
         .json(&payload)
         .send()

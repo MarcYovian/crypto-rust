@@ -859,9 +859,10 @@ pub async fn handle_stream_event(
             let trade_id = initial_order.trade_id;
             let order_id = initial_order.id;
 
-            let updated_trade = with_lifecycle_lock(trade_id, || async move {
+            let updated = with_lifecycle_lock(trade_id, || async move {
                 let mut db_order = Order::find_or_fail(order_id).await?;
                 let mut trade = Trade::find_or_fail(trade_id).await?;
+                let previous_status = trade.status.clone();
                 let now_ts = laravel::now().timestamp();
 
                 let ex_oid = order
@@ -915,16 +916,28 @@ pub async fn handle_stream_event(
                             .filter(OrderFill::order_id.eq(db_order.id))
                             .get()
                             .await?;
-                        let mut already_filled = Decimal::ZERO;
+                        let mut already_filled_real = Decimal::ZERO;
                         for f in &existing_fills {
-                            already_filled += to_rust_decimal("fill.quantity", &f.quantity)?;
+                            if !is_synthetic_entry_fill_id(db_order.id, &f.exchange_trade_id) {
+                                already_filled_real += to_rust_decimal("fill.quantity", &f.quantity)?;
+                            }
                         }
                         let delta_qty = extract_last_fill_qty(&order.raw_payload)
-                            .unwrap_or_else(|| (order.executed_quantity - already_filled).max(Decimal::ZERO));
+                            .unwrap_or_else(|| (order.executed_quantity - already_filled_real).max(Decimal::ZERO));
                         let comm_asset = commission_asset.as_deref().unwrap_or("USDT");
 
                         if let Some(ref ext_id) = exchange_trade_id {
-                            if delta_qty > Decimal::ZERO {
+                            let already_recorded = existing_fills.iter().any(|f| f.exchange_trade_id == *ext_id);
+                            if !already_recorded && delta_qty > Decimal::ZERO {
+                                let mut replaced_synthetic = false;
+                                for fill in existing_fills
+                                    .into_iter()
+                                    .filter(|f| is_synthetic_entry_fill_id(db_order.id, &f.exchange_trade_id))
+                                {
+                                    fill.delete().await?;
+                                    replaced_synthetic = true;
+                                }
+
                                 let comm = commission.unwrap_or_else(|| fill_price * delta_qty * TAKER_FEE_RATE);
                                 record_order_fill_if_absent(
                                     &db_order,
@@ -938,6 +951,10 @@ pub async fn handle_stream_event(
                                     now_ts,
                                 )
                                 .await?;
+
+                                if replaced_synthetic || trade.status != "WAITING_ENTRY" {
+                                    let _ = recompute_trade_financials(&mut trade).await?;
+                                }
                             }
                         } else if existing_fills.is_empty() && order.executed_quantity > Decimal::ZERO {
                             let ext_id = format!("ws-entry-{}", db_order.id);
@@ -1089,18 +1106,21 @@ pub async fn handle_stream_event(
                     }
                 }
 
-                Ok(Some(trade))
+                let status_changed = trade.status != previous_status;
+                Ok(Some((trade, status_changed)))
             })
             .await?;
 
-            if let Some(ref trade) = updated_trade {
+            if let Some((ref trade, status_changed)) = updated {
                 emit_trade_ws_update(trade);
-                if let Err(err) = crate::actions::telegram_bot::notify_trade_update(trade.id).await {
+                if status_changed
+                    && let Err(err) = crate::actions::telegram_bot::notify_trade_update(trade.id).await
+                {
                     tracing::warn!(trade_id = %trade.id, error = %err, "Failed sending Telegram stream notification");
                 }
             }
 
-            Ok(updated_trade)
+            Ok(updated.map(|(trade, _)| trade))
         }
         NormalizedStreamEvent::MarkPriceTick { symbol, mark_price, .. } => {
             let sym = symbol.trim().to_ascii_uppercase();
@@ -1314,6 +1334,10 @@ pub async fn mark_trade_closed_externally(
     .await
 }
 
+fn is_synthetic_entry_fill_id(order_id: Uuid, exchange_trade_id: &str) -> bool {
+    exchange_trade_id == format!("entry-{order_id}") || exchange_trade_id == format!("ws-entry-{order_id}")
+}
+
 fn extract_last_fill_qty(raw_payload: &serde_json::Value) -> Option<Decimal> {
     let raw_l = raw_payload.get("o")?.get("l")?;
     let parsed = match raw_l {
@@ -1343,5 +1367,14 @@ mod tests {
             calculate_bep_price(SignalSide::Short, entry, tick).unwrap(),
             Decimal::new(639_488, 1)
         );
+    }
+
+    #[test]
+    fn synthetic_entry_fill_id_matches_only_placeholder_ids() {
+        let order_id = Uuid::new_v4();
+        assert!(is_synthetic_entry_fill_id(order_id, &format!("entry-{order_id}")));
+        assert!(is_synthetic_entry_fill_id(order_id, &format!("ws-entry-{order_id}")));
+        assert!(!is_synthetic_entry_fill_id(order_id, "77902009"));
+        assert!(!is_synthetic_entry_fill_id(order_id, &format!("entry-{}", Uuid::new_v4())));
     }
 }
