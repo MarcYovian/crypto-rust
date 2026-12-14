@@ -839,7 +839,10 @@ async fn telegram_bot_ingests_valid_and_forwarded_caption_signals(app: Applicati
         .await?;
     assert_eq!(all_signals.len(), 2);
     assert_eq!(all_signals[1].validation_status, "VALID");
-    assert_eq!(all_signals[1].channel_source.as_deref(), Some("telegram:AlphaVipChannel"));
+    assert_eq!(
+        all_signals[1].channel_source.as_deref(),
+        Some("telegram:AlphaVipChannel")
+    );
     assert_eq!(all_signals[1].side, "SHORT");
 
     Ok(())

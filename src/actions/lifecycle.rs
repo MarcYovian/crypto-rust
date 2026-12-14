@@ -1113,9 +1113,7 @@ pub async fn handle_stream_event(
 
             if let Some((ref trade, status_changed)) = updated {
                 emit_trade_ws_update(trade);
-                if status_changed
-                    && let Err(err) = crate::actions::telegram_bot::notify_trade_update(trade.id).await
-                {
+                if status_changed && let Err(err) = crate::actions::telegram_bot::notify_trade_update(trade.id).await {
                     tracing::warn!(trade_id = %trade.id, error = %err, "Failed sending Telegram stream notification");
                 }
             }
@@ -1375,6 +1373,9 @@ mod tests {
         assert!(is_synthetic_entry_fill_id(order_id, &format!("entry-{order_id}")));
         assert!(is_synthetic_entry_fill_id(order_id, &format!("ws-entry-{order_id}")));
         assert!(!is_synthetic_entry_fill_id(order_id, "77902009"));
-        assert!(!is_synthetic_entry_fill_id(order_id, &format!("entry-{}", Uuid::new_v4())));
+        assert!(!is_synthetic_entry_fill_id(
+            order_id,
+            &format!("entry-{}", Uuid::new_v4())
+        ));
     }
 }
