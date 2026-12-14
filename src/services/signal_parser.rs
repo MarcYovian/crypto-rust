@@ -205,8 +205,14 @@ static LEVERAGE_SUFFIX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?:^|[\s(,|;])(-?\d+)[ \t]*x\b").expect("valid LEVERAGE_SUFFIX_RE"));
 
 static CONFIDENCE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bconfidence(?:\s*score)?[ \t]*[:=\-]?[ \t]*(-?\d+)(?:\s*(?:/\s*100\b|%))?")
-        .expect("valid CONFIDENCE_RE")
+    Regex::new(
+        r"(?i)\bconfidence(?:\s*score)?(?:\s*\([^)\n]{1,24}\))?[ \t]*[:=\-]?[ \t]*(-?\d+)(?:\s*(?:/\s*100\b|%))?",
+    )
+    .expect("valid CONFIDENCE_RE")
+});
+
+static NOTE_SECTION_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^[^\w\n]*?(?:ai\s*note|note|catatan)\s*[:\-]").expect("valid NOTE_SECTION_LINE_RE")
 });
 
 const KEYWORD_BLOCKLIST: &[&str] = &[
@@ -583,10 +589,18 @@ fn side_from_keyword(kw: &str) -> Option<SignalSide> {
     }
 }
 
-fn extract_side(cleaned: &str) -> Result<SignalSide, SignalParseError> {
+fn strip_note_sections(cleaned: &str) -> String {
+    cleaned
+        .lines()
+        .filter(|line| !NOTE_SECTION_LINE_RE.is_match(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn extract_side_from_text(text: &str) -> Result<SignalSide, SignalParseError> {
     let mut labeled_long = false;
     let mut labeled_short = false;
-    for cap in LABELED_SIDE_RE.captures_iter(cleaned) {
+    for cap in LABELED_SIDE_RE.captures_iter(text) {
         if let Some(m) = cap.get(1) {
             match side_from_keyword(m.as_str()) {
                 Some(SignalSide::Long) => labeled_long = true,
@@ -602,8 +616,8 @@ fn extract_side(cleaned: &str) -> Result<SignalSide, SignalParseError> {
         (false, false) => {}
     }
 
-    let has_primary_long = PRIMARY_LONG_SIDE_RE.is_match(cleaned);
-    let has_primary_short = PRIMARY_SHORT_SIDE_RE.is_match(cleaned);
+    let has_primary_long = PRIMARY_LONG_SIDE_RE.is_match(text);
+    let has_primary_short = PRIMARY_SHORT_SIDE_RE.is_match(text);
     match (has_primary_long, has_primary_short) {
         (true, false) => return Ok(SignalSide::Long),
         (false, true) => return Ok(SignalSide::Short),
@@ -611,13 +625,21 @@ fn extract_side(cleaned: &str) -> Result<SignalSide, SignalParseError> {
         (false, false) => {}
     }
 
-    let has_buy = FALLBACK_BUY_SIDE_RE.is_match(cleaned);
-    let has_sell = FALLBACK_SELL_SIDE_RE.is_match(cleaned);
+    let has_buy = FALLBACK_BUY_SIDE_RE.is_match(text);
+    let has_sell = FALLBACK_SELL_SIDE_RE.is_match(text);
     match (has_buy, has_sell) {
         (true, false) => Ok(SignalSide::Long),
         (false, true) => Ok(SignalSide::Short),
         (true, true) => Err(SignalParseError::ConflictingSides),
         (false, false) => Err(SignalParseError::MissingSide),
+    }
+}
+
+fn extract_side(cleaned: &str) -> Result<SignalSide, SignalParseError> {
+    let stripped = strip_note_sections(cleaned);
+    match extract_side_from_text(&stripped) {
+        Err(SignalParseError::MissingSide) if stripped != cleaned => extract_side_from_text(cleaned),
+        res => res,
     }
 }
 
@@ -1145,6 +1167,35 @@ mod tests {
             parse_and_validate_signal(entry_target_label).expect("Entry Target label must not collide with Targets");
         assert_eq!(res.parsed.entry_target, dec("95000"));
         assert_eq!(res.parsed.targets, vec![dec("97000"), dec("99000"), dec("101000")]);
+    }
+
+    #[test]
+    fn parses_ai_agent_chart_pattern_short_signal() {
+        let raw = "🤖 AI Agent Detect Chart Pattern\n\n🚨 Symbol: ZECUSDT 🔴 Short\n⏱ Timeframe: 15m\n📈 Leverage: 75x\n🔷 Pattern: Falling Wedge(Contracting)\n\n💰 Entry: 704.4746666667\n🛡 SL: 713.4855733333 (-95.93%)\n🎯 TP1: 695.0226666667 (+100.63%)\n⚡️ TP2: 683.9953333333 (+218.03%)\n🔥 TP3: 680.5754 (+254.44%)\n\n🧠 Confidence Score (AI): 60%\n📝 AI Note: Entry short di 704.47 belum menempel pada batas atas wedge/lower-high yang terkonfirmasi dan arah short-nya bertentangan dengan bias bullish dari pola Falling Wedge(Contracting) yang diklaim, sehingga kualitas sinyalnya sedang; sebaiknya tunggu konfirmasi rejection nyata di garis atas wedge atau gunakan pola acuan yang selaras dengan arah short.\n🔗 Lihat Chart di TradingView\n⚠️ Not Financial Advice";
+        let parsed = parse_signal_fields(raw).expect("AI Agent chart pattern signal should parse");
+
+        assert_eq!(parsed.raw_symbol, "ZECUSDT");
+        assert_eq!(parsed.normalized_symbol, "ZECUSDT");
+        assert_eq!(parsed.side, SignalSide::Short);
+        assert_eq!(parsed.leverage, 75);
+        assert_eq!(parsed.confidence_score, 60);
+        assert_eq!(
+            parsed.entry_target,
+            Decimal::from_str("704.4746666667").expect("valid decimal")
+        );
+        assert_eq!(
+            parsed.stop_loss,
+            Decimal::from_str("713.4855733333").expect("valid decimal")
+        );
+        assert_eq!(parsed.targets.len(), 3);
+        assert!(validate_signal_hierarchy(&parsed).is_ok());
+    }
+
+    #[test]
+    fn ignores_opposing_side_keyword_inside_ai_note() {
+        let raw = "Symbol: BTCUSDT Short\nEntry: 95000\nSL: 97000\nTP1: 93000\nTP2: 91000\nTP3: 89000\n📝 AI Note: Setup opposes long and bull momentum on higher timeframe.";
+        let parsed = parse_signal_fields(raw).expect("opposing keywords inside AI Note must be ignored");
+        assert_eq!(parsed.side, SignalSide::Short);
     }
 
     #[test]

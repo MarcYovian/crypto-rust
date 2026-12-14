@@ -10,13 +10,14 @@ use serde_json::Value;
 
 use crate::actions::execution;
 use crate::actions::risk::RiskActionError;
-use crate::actions::{credentials, lifecycle, settings, telegram as linking};
+use crate::actions::{credentials, lifecycle, settings, signals, telegram as linking};
 use crate::exchange::errors::sanitize_upstream_message;
 use crate::exchange::registry::ConnectorRegistry;
-use crate::models::{Trade, User, UserTelegramIdentity, UserTradingProfile};
+use crate::models::{Trade, TradeTarget, User, UserTelegramIdentity, UserTradingProfile};
 use crate::services::crypto_vault::{CryptoVault, EncryptedCredentials, SecretString};
 use crate::services::position_sizer::PositionSizerError;
 use crate::services::redis_ns;
+use crate::services::signal_parser;
 use crate::services::telegram as tg;
 
 const MENU_STATUS: &str = "📊 Status & Saldo";
@@ -49,6 +50,18 @@ struct MessagePayload {
     chat: ChatPayload,
     #[serde(default)]
     text: Option<String>,
+    #[serde(default)]
+    caption: Option<String>,
+    #[serde(default)]
+    forward_from_chat: Option<ForwardChatPayload>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ForwardChatPayload {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -176,9 +189,16 @@ async fn handle_message(message: MessagePayload) -> laravel::Result<()> {
     if from.is_bot == Some(true) {
         return Ok(());
     }
-    let Some(text) = message.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) else {
+    let Some(text) = message
+        .text
+        .as_deref()
+        .or(message.caption.as_deref())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    else {
         return Ok(());
     };
+    let channel_source = extract_channel_source(message.forward_from_chat.as_ref());
     let chat_id = message.chat.id;
 
     let (command, argument) = match text.split_once(char::is_whitespace) {
@@ -224,8 +244,12 @@ async fn handle_message(message: MessagePayload) -> laravel::Result<()> {
         MENU_PAUSE => toggle_pause(&user, chat_id).await,
         MENU_HELP => show_help(chat_id).await,
         _ => {
-            reply(chat_id, "Pilih menu di bawah ini atau ketik /start.").await?;
-            send_main_menu(chat_id).await
+            if looks_like_signal(text) {
+                handle_signal_message(&user, chat_id, text, channel_source).await
+            } else {
+                reply(chat_id, "Pilih menu di bawah ini atau ketik /start.").await?;
+                send_main_menu(chat_id).await
+            }
         }
     }
 }
@@ -374,10 +398,7 @@ async fn handle_callback(callback: CallbackQueryPayload) -> laravel::Result<()> 
 async fn approve_trade(user: &User, trade_id: Uuid, chat_id: i64) -> laravel::Result<()> {
     let registry = ConnectorRegistry::new();
     match execution::approve_and_execute_trade(user, trade_id, &registry).await {
-        Ok(trade) => {
-            reply(chat_id, format!("✅ Trade {} dieksekusi.", short_id(trade.id))).await?;
-            notify_trade_update(trade_id).await
-        }
+        Ok(trade) => reply(chat_id, format!("✅ Trade {} dieksekusi.", short_id(trade.id))).await,
         Err(err) => {
             tracing::warn!(trade_id = %trade_id, error = %err, "Telegram approve failed");
             let summary = format_execution_error_for_user(&err);
@@ -579,7 +600,7 @@ async fn show_risk_menu(user: &User, chat_id: i64) -> laravel::Result<()> {
 async fn show_help(chat_id: i64) -> laravel::Result<()> {
     reply(
         chat_id,
-        "❓ <b>Bantuan</b>\n\n• Status & Saldo — ringkasan akun\n• Posisi Aktif — daftar trade dan tombol tutup\n• Setup Exchange API — hubungkan API key Binance\n• Pengaturan Risiko — ubah risiko per trade\n• Pause / Resume — hentikan atau lanjutkan eksekusi\n\n<code>/start</code> untuk menu utama, <code>/unlink</code> untuk memutus akun.",
+        "❓ <b>Bantuan</b>\n\n• Status & Saldo — ringkasan akun\n• Posisi Aktif — daftar trade dan tombol tutup\n• Setup Exchange API — hubungkan API key Binance\n• Pengaturan Risiko — ubah risiko per trade\n• Pause / Resume — hentikan atau lanjutkan eksekusi\n• Kirim / forward sinyal trading langsung ke chat ini untuk parsing & approval otomatis\n\n<code>/start</code> untuk menu utama, <code>/unlink</code> untuk memutus akun.",
     )
     .await
 }
@@ -700,6 +721,49 @@ async fn handle_wizard(
     }
 }
 
+async fn handle_signal_message(
+    user: &User,
+    chat_id: i64,
+    raw_message: &str,
+    channel_source: String,
+) -> laravel::Result<()> {
+    let registry = ConnectorRegistry::new();
+    let input = signals::ParseSignalInput {
+        raw_message: raw_message.to_owned(),
+        exchange_account_id: None,
+        channel_source: Some(channel_source),
+        create_trade: Some(true),
+    };
+
+    match signals::parse_and_persist_signal(user, input, &registry).await {
+        Ok(Ok(dto)) => {
+            if dto.trade_id.is_none() {
+                let symbol = dto.symbol.as_deref().unwrap_or(&dto.raw_symbol);
+                reply(
+                    chat_id,
+                    format!(
+                        "✅ Sinyal {symbol} {} valid & tersimpan (Entry: {}, SL: {}, {}x), tetapi belum ada Exchange API aktif sehingga trade belum dibuat.\n\nGunakan menu 🔑 Setup Exchange API terlebih dahulu.",
+                        dto.side, dto.entry_target, dto.stop_loss, dto.leverage
+                    ),
+                )
+                .await?;
+            }
+            Ok(())
+        }
+        Ok(Err(failure)) => {
+            reply(
+                chat_id,
+                format!("❌ Sinyal ditolak ({}): {}", failure.code, failure.message),
+            )
+            .await
+        }
+        Err(err) => {
+            tracing::warn!(user_id = user.id, error = %err, "Telegram signal processing failed");
+            reply(chat_id, "❌ Gagal memproses sinyal. Coba lagi nanti.").await
+        }
+    }
+}
+
 pub async fn notify_trade_pending(trade_id: Uuid) -> laravel::Result<()> {
     let Some(trade) = Trade::find(trade_id).await? else {
         return Ok(());
@@ -710,6 +774,21 @@ pub async fn notify_trade_pending(trade_id: Uuid) -> laravel::Result<()> {
     let symbol = trade_symbol(&trade).await?;
     let entry = to_rust_decimal_or_zero(&trade.planned_entry);
     let sl = to_rust_decimal_or_zero(&trade.stop_loss);
+    let targets = TradeTarget::query()
+        .filter(TradeTarget::trade_id.eq(trade.id))
+        .order_by(TradeTarget::target_index.asc())
+        .get()
+        .await?;
+    let tp_lines: String = targets
+        .iter()
+        .map(|target| {
+            format!(
+                "\nTP{}: {}",
+                target.target_index,
+                to_rust_decimal_or_zero(&target.target_price).normalize()
+            )
+        })
+        .collect();
 
     let markup = tg::inline_keyboard(vec![vec![
         ("✅ Approve".to_owned(), format!("trade:approve:{trade_id}")),
@@ -719,7 +798,7 @@ pub async fn notify_trade_pending(trade_id: Uuid) -> laravel::Result<()> {
     tg::send_message_with_markup(
         identity.telegram_chat_id,
         format!(
-            "🔔 <b>Sinyal Baru</b>\n\n<b>{symbol}</b> {}\nEntry: {entry}\nStop loss: {sl}\nLeverage: {}x\n\nSetujui untuk mengeksekusi.",
+            "🔔 <b>Sinyal Baru</b>\n\n<b>{symbol}</b> {}\nEntry: {entry}\nStop loss: {sl}{tp_lines}\nLeverage: {}x\n\nSetujui untuk mengeksekusi.",
             trade.side, trade.leverage
         ),
         markup,
@@ -740,7 +819,7 @@ pub async fn notify_trade_update(trade_id: Uuid) -> laravel::Result<()> {
     tg::send_message(
         identity.telegram_chat_id,
         &format!(
-            "ℹ️ <b>{symbol}</b> {}\nStatus: {}\nEntry: {}\nSisa qty: {}",
+            "ℹ️ {symbol} {}\nStatus: {}\nEntry: {}\nSisa qty: {}",
             trade.side,
             human_status(&trade.status),
             trade
@@ -830,6 +909,84 @@ fn state_key(user_id: u64) -> String {
 
 fn onboarding_key(user_id: u64) -> String {
     redis_ns::key(&format!("onboarding:key:{user_id}"))
+}
+
+fn extract_channel_source(forward_from_chat: Option<&ForwardChatPayload>) -> String {
+    forward_from_chat
+        .and_then(|chat| {
+            chat.username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| chat.title.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        })
+        .map(|name| format!("telegram:{name}"))
+        .unwrap_or_else(|| "telegram".to_owned())
+}
+
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(offset) = haystack[start..].find(needle) {
+        let idx = start + offset;
+        let before_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_ascii_alphanumeric());
+        let after_idx = idx + needle.len();
+        let after_ok = haystack[after_idx..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !ch.is_ascii_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + needle.len();
+    }
+    false
+}
+
+fn has_digit_x(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if byte == b'x' && idx > 0 && bytes[idx - 1].is_ascii_digit() {
+            let after_ok = bytes.get(idx + 1).is_none_or(|b| !b.is_ascii_alphanumeric());
+            if after_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn looks_like_signal(text: &str) -> bool {
+    if text.starts_with('/') {
+        return false;
+    }
+    if signal_parser::parse_signal_fields(text).is_ok() {
+        return true;
+    }
+
+    let cleaned = signal_parser::clean_signal_text(text).to_ascii_lowercase();
+    let has_entry = cleaned.contains("entry") || cleaned.contains("ep:");
+    let has_sl = contains_word(&cleaned, "sl")
+        || cleaned.contains("stop loss")
+        || cleaned.contains("stop-loss")
+        || cleaned.contains("invalidation");
+    let has_tp = cleaned.contains("tp1")
+        || cleaned.contains("tp2")
+        || cleaned.contains("tp:")
+        || cleaned.contains("target")
+        || cleaned.contains("take profit");
+    let has_symbol = cleaned.contains("symbol:") || cleaned.contains("pair:") || cleaned.contains("usdt");
+    let has_leverage = cleaned.contains("leverage") || has_digit_x(&cleaned);
+    let has_side = contains_word(&cleaned, "long") || contains_word(&cleaned, "short");
+
+    let count = [has_entry, has_sl, has_tp, has_symbol, has_leverage, has_side]
+        .into_iter()
+        .filter(|matched| *matched)
+        .count();
+
+    count >= 2 && (has_entry || has_sl || has_tp)
 }
 
 fn is_command(command: &str, name: &str) -> bool {
@@ -977,5 +1134,63 @@ mod tests {
         let formatted_cred = format_credential_error_for_user(&cred_err);
         assert!(!formatted_cred.contains("fapi.binance.com"));
         assert!(!formatted_cred.contains("mykey123"));
+    }
+
+    #[test]
+    fn looks_like_signal_distinguishes_signals_from_casual_chat() {
+        let valid = "BTCUSDT LONG\nEntry: 95000\nSL: 93000\nTP1: 97000\nTP2: 99000\nLeverage: 10x";
+        assert!(looks_like_signal(valid));
+
+        let partial = "Pair: ETHUSDT\nEntry: 3500\nInvalidation: 3650";
+        assert!(looks_like_signal(partial));
+
+        let malformed_missing_side = "SOLUSDT\nEP: 150\nStop-Loss: 140\nTarget: 170\n20x";
+        assert!(looks_like_signal(malformed_missing_side));
+
+        assert!(!looks_like_signal("/start"));
+        assert!(!looks_like_signal("/help BTCUSDT LONG Entry: 95000 SL: 93000"));
+        assert!(!looks_like_signal("halo"));
+        assert!(!looks_like_signal("tolong cek target hari ini"));
+        assert!(!looks_like_signal("apakah btc usdt bagus untuk long?"));
+        assert!(!looks_like_signal("long time no see"));
+    }
+
+    #[test]
+    fn message_payload_deserializes_caption_and_forward_from_chat() {
+        let payload = serde_json::json!({
+            "update_id": 1001,
+            "message": {
+                "message_id": 42,
+                "from": {
+                    "id": 999,
+                    "is_bot": false,
+                    "username": "trader_one"
+                },
+                "chat": {
+                    "id": 999
+                },
+                "caption": "BTCUSDT LONG\nEntry: 95000\nSL: 93000\nTP1: 97000",
+                "forward_from_chat": {
+                    "title": "Alpha VIP Signals",
+                    "username": "AlphaVipChannel"
+                }
+            }
+        });
+
+        let update: UpdatePayload = serde_json::from_value(payload).expect("deserialize update");
+        let msg = update.message.expect("message present");
+        assert!(msg.text.is_none());
+        assert!(msg.caption.as_deref().is_some_and(|c| c.contains("BTCUSDT")));
+        assert_eq!(
+            extract_channel_source(msg.forward_from_chat.as_ref()),
+            "telegram:AlphaVipChannel"
+        );
+
+        let title_only = ForwardChatPayload {
+            title: Some("  VIP Group  ".to_owned()),
+            username: Some("   ".to_owned()),
+        };
+        assert_eq!(extract_channel_source(Some(&title_only)), "telegram:VIP Group");
+        assert_eq!(extract_channel_source(None), "telegram");
     }
 }
