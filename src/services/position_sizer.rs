@@ -62,9 +62,7 @@ pub fn step_risk_basis(snapshot_equity: Decimal, step: Decimal) -> Result<Decima
         )));
     }
     let rem = snapshot_equity.checked_rem(step).ok_or_else(|| {
-        PositionSizerError::InvalidInput(format!(
-            "step sizing remainder overflow for {snapshot_equity} / {step}"
-        ))
+        PositionSizerError::InvalidInput(format!("step sizing remainder overflow for {snapshot_equity} / {step}"))
     })?;
     if rem.is_zero() {
         return Ok(snapshot_equity);

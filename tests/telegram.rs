@@ -956,8 +956,13 @@ async fn telegram_risk_step_and_mode_callbacks_preserve_other_settings(app: Appl
     );
 
     // 3. risk:mode:PERCENT switches back to PERCENT while preserving step
-    let cb_pct_mode =
-        telegram_callback_payload(unique_update_id(), "cb-mode-pct", tg_user_id, chat_id, "risk:mode:PERCENT");
+    let cb_pct_mode = telegram_callback_payload(
+        unique_update_id(),
+        "cb-mode-pct",
+        tg_user_id,
+        chat_id,
+        "risk:mode:PERCENT",
+    );
     telegram_bot::handle_update(cb_pct_mode).await?;
 
     let profile = UserTradingProfile::find_or_fail(user.id).await?;
@@ -968,8 +973,13 @@ async fn telegram_risk_step_and_mode_callbacks_preserve_other_settings(app: Appl
     );
 
     // 4. risk:step:custom wizard accepts numeric message "250"
-    let cb_custom =
-        telegram_callback_payload(unique_update_id(), "cb-step-custom", tg_user_id, chat_id, "risk:step:custom");
+    let cb_custom = telegram_callback_payload(
+        unique_update_id(),
+        "cb-step-custom",
+        tg_user_id,
+        chat_id,
+        "risk:step:custom",
+    );
     telegram_bot::handle_update(cb_custom).await?;
     let msg_custom = telegram_message_payload(
         unique_update_id(),

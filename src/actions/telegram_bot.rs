@@ -891,11 +891,7 @@ async fn handle_wizard(
                 return Ok(());
             };
             if step < Decimal::from(1) || step > Decimal::from(1_000_000) {
-                reply(
-                    chat_id,
-                    "❌ Nilai kelipatan harus antara 1 sampai 1000000 USDT.",
-                )
-                .await?;
+                reply(chat_id, "❌ Nilai kelipatan harus antara 1 sampai 1000000 USDT.").await?;
                 return Ok(());
             }
             clear_state(user.id).await?;

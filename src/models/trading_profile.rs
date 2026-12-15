@@ -85,10 +85,6 @@ impl UserTradingProfileFactory {
     }
 
     pub fn step_mode(self, step: Decimal) -> Self {
-        self.state(move |profile, _| {
-            profile
-                .risk_sizing_mode("STEP")
-                .risk_balance_step(Some(step.clone()))
-        })
+        self.state(move |profile, _| profile.risk_sizing_mode("STEP").risk_balance_step(Some(step.clone())))
     }
 }
