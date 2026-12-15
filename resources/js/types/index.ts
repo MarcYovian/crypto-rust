@@ -10,6 +10,8 @@ export interface User {
 export interface TradingProfile {
     user_id: number;
     risk_per_trade_pct: string | number;
+    risk_sizing_mode?: 'PERCENT' | 'STEP';
+    risk_balance_step?: string | number | null;
     daily_loss_limit_pct: string | number;
     default_leverage: number;
     max_concurrent_trades: number;
@@ -18,6 +20,18 @@ export interface TradingProfile {
     is_bot_paused: boolean;
     created_at?: string;
     updated_at?: string;
+}
+
+export interface AccountEffectiveRiskPreview {
+    exchange_account_id: string;
+    exchange_code: string;
+    label: string;
+    mode: 'PERCENT' | 'STEP';
+    risk_pct: string;
+    step: string | null;
+    snapshot_equity: string | null;
+    risk_basis: string | null;
+    risk_amount_usdt: string | null;
 }
 
 export interface TelegramIdentitySummary {

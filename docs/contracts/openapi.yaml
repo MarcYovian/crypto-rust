@@ -231,10 +231,35 @@ paths:
     /api/v1/users/settings:
         put:
             tags: [Users]
-            summary: Update `user_trading_profiles` risk, leverage, FOMO, TP allocations, and bot pause state
+            summary: Update `user_trading_profiles` risk (`risk_per_trade_pct`, `risk_sizing_mode`, `risk_balance_step`), leverage, FOMO, TP allocations, and bot pause state
             security: [{ sessionCookie: [], csrfHeader: [] }]
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            type: object
+                            required:
+                                - risk_per_trade_pct
+                                - daily_loss_limit_pct
+                                - default_leverage
+                                - max_concurrent_trades
+                                - max_fomo_deviation_pct
+                                - default_tp_allocations
+                                - is_bot_paused
+                            properties:
+                                risk_per_trade_pct: { type: string, example: '2.00' }
+                                risk_sizing_mode: { type: string, enum: [PERCENT, STEP], default: PERCENT }
+                                risk_balance_step: { type: string, nullable: true, example: '100.00' }
+                                daily_loss_limit_pct: { type: string, example: '5.00' }
+                                default_leverage: { type: integer, minimum: 1, maximum: 125 }
+                                max_concurrent_trades: { type: integer, minimum: 1, maximum: 20 }
+                                max_fomo_deviation_pct: { type: string, example: '1.50' }
+                                default_tp_allocations: { type: array, items: { type: string } }
+                                is_bot_paused: { type: boolean }
             responses:
                 '200': { $ref: '#/components/responses/Ok' }
+                '422': { $ref: '#/components/responses/ValidationError' }
 
     /api/v1/users/profile:
         put:

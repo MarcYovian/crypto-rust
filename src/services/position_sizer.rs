@@ -50,6 +50,31 @@ pub struct PositionSizeInput {
     pub requested_leverage: u32,
     pub rules: SymbolRules,
     pub tp_allocations: Vec<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub risk_basis_override: Option<Decimal>,
+}
+
+/// Rounds a daily equity snapshot UP to the nearest multiple of `step`.
+pub fn step_risk_basis(snapshot_equity: Decimal, step: Decimal) -> Result<Decimal, PositionSizerError> {
+    if snapshot_equity <= Decimal::ZERO || step <= Decimal::ZERO {
+        return Err(PositionSizerError::InvalidInput(format!(
+            "step sizing requires positive snapshot_equity and step, got {snapshot_equity} / {step}"
+        )));
+    }
+    let rem = snapshot_equity.checked_rem(step).ok_or_else(|| {
+        PositionSizerError::InvalidInput(format!("step sizing remainder overflow for {snapshot_equity} / {step}"))
+    })?;
+    if rem.is_zero() {
+        return Ok(snapshot_equity);
+    }
+    snapshot_equity
+        .checked_sub(rem)
+        .and_then(|v| v.checked_add(step))
+        .ok_or_else(|| {
+            PositionSizerError::InvalidInput(format!(
+                "step sizing arithmetic overflow for {snapshot_equity} / {step}"
+            ))
+        })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,7 +367,16 @@ pub fn calculate_position_size(input: &PositionSizeInput) -> Result<PositionSize
         )));
     }
 
-    let risk_amount_usdt = input.total_margin_balance * input.risk_pct / Decimal::ONE_HUNDRED;
+    if let Some(basis) = input.risk_basis_override
+        && basis <= Decimal::ZERO
+    {
+        return Err(PositionSizerError::InvalidInput(format!(
+            "risk_basis_override must be positive, got {basis}"
+        )));
+    }
+
+    let risk_basis = input.risk_basis_override.unwrap_or(input.total_margin_balance);
+    let risk_amount_usdt = risk_basis * input.risk_pct / Decimal::ONE_HUNDRED;
     let stop_distance = (input.entry_price - input.stop_loss).abs();
     let raw_qty = risk_amount_usdt / stop_distance;
 
@@ -432,6 +466,7 @@ pub async fn compute_position_size(
     requested_leverage: u32,
     tp_allocations: Vec<Decimal>,
     instrument_override: Option<&Instrument>,
+    risk_basis_override: Option<Decimal>,
 ) -> Result<PositionSizeResult, PositionSizerError> {
     let snapshot = connector.get_account_snapshot().await?;
     let rules = fetch_symbol_rules_cached(provider, symbol, connector, instrument_override).await?;
@@ -445,6 +480,7 @@ pub async fn compute_position_size(
         requested_leverage,
         rules,
         tp_allocations,
+        risk_basis_override,
     })
 }
 
@@ -578,6 +614,7 @@ mod tests {
             requested_leverage: 10,
             rules: sample_rules(),
             tp_allocations: vec![dec(100, 0)],
+            risk_basis_override: None,
         })
         .unwrap_err();
         assert!(matches!(err, PositionSizerError::ZeroLotSize { .. }));
@@ -600,6 +637,7 @@ mod tests {
             requested_leverage: 10,
             rules,
             tp_allocations: vec![dec(50, 0), dec(30, 0), dec(20, 0)],
+            risk_basis_override: None,
         })
         .unwrap();
 
@@ -649,6 +687,7 @@ mod tests {
             requested_leverage: 100,
             rules: high_max_qty_rules,
             tp_allocations: vec![dec(50, 0), dec(30, 0), dec(20, 0)],
+            risk_basis_override: None,
         })
         .unwrap();
         assert_eq!(sized.notional, dec(200_000, 0));
@@ -671,6 +710,7 @@ mod tests {
             requested_leverage: 10,
             rules: min_qty_rules,
             tp_allocations: vec![dec(100, 0)],
+            risk_basis_override: None,
         })
         .unwrap_err();
         assert!(matches!(err, PositionSizerError::FilterViolation { ref field, .. } if field == "min_qty"));
@@ -687,6 +727,7 @@ mod tests {
             requested_leverage: 10,
             rules: max_qty_rules,
             tp_allocations: vec![dec(100, 0)],
+            risk_basis_override: None,
         })
         .unwrap_err();
         assert!(matches!(err, PositionSizerError::FilterViolation { ref field, .. } if field == "max_qty"));
@@ -703,6 +744,7 @@ mod tests {
             requested_leverage: 10,
             rules: min_notional_rules,
             tp_allocations: vec![dec(100, 0)],
+            risk_basis_override: None,
         })
         .unwrap_err();
         assert!(matches!(
@@ -720,6 +762,7 @@ mod tests {
             requested_leverage: 10,
             rules: sample_rules(),
             tp_allocations: vec![dec(100, 0)],
+            risk_basis_override: None,
         })
         .unwrap_err();
         assert!(matches!(err, PositionSizerError::InsufficientMargin { .. }));
@@ -754,6 +797,7 @@ mod tests {
             100,            // requested 100x
             vec![dec(50, 0), dec(30, 0), dec(20, 0)],
             None,
+            None,
         )
         .await
         .expect("compute position size via mock connector");
@@ -765,5 +809,46 @@ mod tests {
         assert_eq!(res.effective_leverage, 100);
         assert_eq!(res.required_margin, dec(100, 0));
         assert_eq!(res.target_qtys, vec![dec(10, 2), dec(6, 2), dec(4, 2)]);
+    }
+
+    #[test]
+    fn step_risk_basis_rounds_up_to_nearest_multiple() {
+        assert_eq!(step_risk_basis(dec(200, 0), dec(100, 0)).unwrap(), dec(200, 0));
+        assert_eq!(step_risk_basis(dec(20001, 2), dec(100, 0)).unwrap(), dec(300, 0));
+        assert_eq!(step_risk_basis(dec(10001, 2), dec(100, 0)).unwrap(), dec(200, 0));
+        assert_eq!(step_risk_basis(dec(1, 2), dec(100, 0)).unwrap(), dec(100, 0));
+        assert_eq!(step_risk_basis(dec(220, 0), dec(100, 0)).unwrap(), dec(300, 0));
+        assert_eq!(step_risk_basis(dec(190, 0), dec(100, 0)).unwrap(), dec(200, 0));
+        assert_eq!(step_risk_basis(dec(260, 0), dec(250, 0)).unwrap(), dec(500, 0));
+
+        assert!(matches!(
+            step_risk_basis(Decimal::ZERO, dec(100, 0)),
+            Err(PositionSizerError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            step_risk_basis(dec(100, 0), Decimal::ZERO),
+            Err(PositionSizerError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn calculate_position_size_uses_risk_basis_override() {
+        let mut rules = sample_rules();
+        rules.min_notional = dec(10, 0);
+        let res = calculate_position_size(&PositionSizeInput {
+            total_margin_balance: dec(180, 0),
+            available_balance: dec(180, 0),
+            risk_pct: dec(2, 0),
+            entry_price: dec(100, 0),
+            stop_loss: dec(90, 0), // stop = 10 -> raw_qty = 6 / 10 = 0.6
+            requested_leverage: 10,
+            rules,
+            tp_allocations: vec![dec(100, 0)],
+            risk_basis_override: Some(dec(300, 0)),
+        })
+        .unwrap();
+
+        assert_eq!(res.risk_amount_usdt, dec(6, 0));
+        assert_eq!(res.lot_size, dec(6, 1));
     }
 }
