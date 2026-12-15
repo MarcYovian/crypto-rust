@@ -26,6 +26,25 @@ pub struct RiskAccountStatusDto {
     pub circuit_breaker_until: Option<Timestamp>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct EffectiveRiskPreview {
+    pub mode: String,
+    pub risk_pct: String,
+    pub step: Option<String>,
+    pub snapshot_equity: Option<String>,
+    pub risk_basis: Option<String>,
+    pub risk_amount_usdt: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AccountEffectiveRiskPreview {
+    pub exchange_account_id: Uuid,
+    pub exchange_code: String,
+    pub label: String,
+    #[serde(flatten)]
+    pub preview: EffectiveRiskPreview,
+}
+
 #[derive(Clone, Debug, Serialize, db::FromRow)]
 pub struct AuditLogDto {
     pub id: Uuid,
@@ -781,4 +800,104 @@ pub async fn list_audit_logs_for_user(user_id: u64, limit: u32) -> laravel::Resu
     )
     .select_as::<AuditLogDto>()
     .await
+}
+
+/// Idempotently records today's (UTC) starting equity for an account and returns the stored value.
+/// First writer wins; later calls on the same UTC date never overwrite a positive snapshot.
+pub async fn ensure_daily_equity_snapshot(
+    user_id: u64,
+    exchange_account_id: Uuid,
+    equity: Decimal,
+) -> laravel::Result<Decimal> {
+    let uid = i64::try_from(user_id).map_err(|_| laravel::Error::msg("invalid user_id"))?;
+    let today = laravel::now().date();
+    let zero = Decimal::from(0);
+    let clean_equity = equity.max(zero.clone());
+
+    db::transaction(async |tx| {
+        db::query!(
+            tx,
+            "SELECT id FROM exchange_accounts WHERE id = {exchange_account_id} AND user_id = {uid} FOR UPDATE"
+        )
+        .select_one()
+        .await?
+        .or_abort(404)?;
+
+        db::query!(
+            tx,
+            "INSERT INTO daily_risk_ledgers (user_id, exchange_account_id, trade_date, starting_equity, current_equity)
+             VALUES ({uid}, {exchange_account_id}, {today}, {clean_equity}, {clean_equity})
+             ON CONFLICT (exchange_account_id, trade_date) DO NOTHING"
+        )
+        .statement()
+        .await?;
+
+        let mut ledger = DailyRiskLedger::query()
+            .filter(
+                DailyRiskLedger::exchange_account_id.eq(exchange_account_id) & DailyRiskLedger::trade_date.eq(today),
+            )
+            .first()
+            .await?
+            .or_abort(404)?;
+
+        if ledger.starting_equity <= zero && clean_equity > zero {
+            let next_current = if ledger.current_equity <= zero {
+                clean_equity.clone()
+            } else {
+                ledger.current_equity.clone()
+            };
+            update!(ledger {
+                starting_equity: clean_equity.clone(),
+                current_equity: next_current,
+            })
+            .await?;
+        }
+
+        Ok::<_, laravel::Error>(ledger.starting_equity)
+    })
+    .await
+}
+
+pub fn effective_risk_preview(profile: &UserTradingProfile, snapshot_equity: Option<&Decimal>) -> EffectiveRiskPreview {
+    use std::str::FromStr;
+
+    let pct_rust = rust_decimal::Decimal::from_str(&profile.risk_per_trade_pct.to_string()).unwrap_or_default();
+    let step_rust = profile
+        .risk_balance_step
+        .as_ref()
+        .and_then(|s| rust_decimal::Decimal::from_str(&s.to_string()).ok());
+    let snap_rust = snapshot_equity
+        .and_then(|eq| rust_decimal::Decimal::from_str(&eq.to_string()).ok())
+        .filter(|eq| *eq > rust_decimal::Decimal::ZERO);
+
+    let mode = profile.risk_sizing_mode.clone();
+    let risk_pct = pct_rust.round_dp(2).to_string();
+    let step = step_rust.map(|s| s.round_dp(2).normalize().to_string());
+    let snapshot_str = snap_rust.map(|s| s.round_dp(2).to_string());
+
+    let (risk_basis, risk_amount_usdt) = match (mode.as_str(), snap_rust, step_rust) {
+        ("STEP", Some(eq), Some(st)) if st > rust_decimal::Decimal::ZERO => {
+            match crate::services::position_sizer::step_risk_basis(eq, st) {
+                Ok(basis) => {
+                    let risk = (basis * pct_rust / rust_decimal::Decimal::ONE_HUNDRED).round_dp(2);
+                    (Some(basis.round_dp(2).to_string()), Some(risk.to_string()))
+                }
+                Err(_) => (None, None),
+            }
+        }
+        ("PERCENT", Some(eq), _) => {
+            let risk = (eq * pct_rust / rust_decimal::Decimal::ONE_HUNDRED).round_dp(2);
+            (Some(eq.round_dp(2).to_string()), Some(risk.to_string()))
+        }
+        _ => (None, None),
+    };
+
+    EffectiveRiskPreview {
+        mode,
+        risk_pct,
+        step,
+        snapshot_equity: snapshot_str,
+        risk_basis,
+        risk_amount_usdt,
+    }
 }

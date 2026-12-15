@@ -20,8 +20,8 @@ use crate::exchange::types::{
     PositionSide, UnifiedOrder, WorkingType,
 };
 use crate::models::{
-    Exchange, ExchangeAccount, ExchangeCredentialSecret, Instrument, Order, OrderFill, Signal, SignalTarget, Trade,
-    TradePolicy, TradeTarget, User, UserTradingProfile,
+    DailyRiskLedger, Exchange, ExchangeAccount, ExchangeCredentialSecret, Instrument, Order, OrderFill, Signal,
+    SignalTarget, Trade, TradePolicy, TradeTarget, User, UserTradingProfile,
 };
 use crate::services::anti_fomo::{self, AntiFomoError, AntiFomoResult, FomoAbortReason};
 use crate::services::crypto_vault::{CryptoVault, EncryptedCredentials, VaultError};
@@ -756,6 +756,56 @@ async fn approve_and_execute_trade_inner(
         Some(p) => to_rust_decimal("risk_per_trade_pct", &p.risk_per_trade_pct)?,
         None => to_rust_decimal("risk_pct_snapshot", &trade.risk_pct_snapshot)?,
     };
+    let risk_basis_override = match profile.as_ref() {
+        Some(p) if p.risk_sizing_mode == "STEP" => {
+            if let Some(ref step_db) = p.risk_balance_step {
+                let today = laravel::now().date();
+                let existing_snapshot = DailyRiskLedger::query()
+                    .filter(
+                        DailyRiskLedger::exchange_account_id.eq(trade.exchange_account_id)
+                            & DailyRiskLedger::trade_date.eq(today),
+                    )
+                    .first()
+                    .await?
+                    .map(|l| l.starting_equity)
+                    .filter(|eq| *eq > LaravelDecimal::from(0));
+
+                let snapshot_db = match existing_snapshot {
+                    Some(eq) => eq,
+                    None => {
+                        tracing::warn!(
+                            trade_id = %trade.id,
+                            exchange_account_id = %trade.exchange_account_id,
+                            "Daily equity snapshot missing for today; capturing live balance fallback"
+                        );
+                        let live_snap = connector.get_account_snapshot().await?;
+                        risk::ensure_daily_equity_snapshot(
+                            user.id,
+                            trade.exchange_account_id,
+                            to_laravel_decimal(live_snap.total_margin_balance)?,
+                        )
+                        .await?
+                    }
+                };
+
+                let snapshot_dec = to_rust_decimal("starting_equity", &snapshot_db)?;
+                let step_dec = to_rust_decimal("risk_balance_step", step_db)?;
+                let basis = position_sizer::step_risk_basis(snapshot_dec, step_dec)?;
+                tracing::info!(
+                    trade_id = %trade.id,
+                    risk_sizing_mode = "STEP",
+                    snapshot_equity = %snapshot_dec,
+                    step = %step_dec,
+                    risk_basis = %basis,
+                    "Resolved STEP risk basis"
+                );
+                Some(basis)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
     let requested_leverage = u32::try_from(trade.leverage.max(1)).unwrap_or(10);
     let tp_allocations: Vec<Decimal> = targets
         .iter()
@@ -772,6 +822,7 @@ async fn approve_and_execute_trade_inner(
         requested_leverage,
         tp_allocations,
         Some(&instrument),
+        risk_basis_override,
     )
     .await?;
 

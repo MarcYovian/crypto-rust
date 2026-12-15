@@ -29,6 +29,7 @@ Immutable records capturing **why** key architectural trade-offs were made and w
 | [adr/0004-timescaledb-caggs-and-single-flight-hydration.md](adr/0004-timescaledb-caggs-and-single-flight-hydration.md) | Accepted | Modifying `candles_1m`, continuous aggregates, or `/api/v1/candles` hydration locks |
 | [adr/0005-single-writer-lifecycle-fsm-and-redis-locks.md](adr/0005-single-writer-lifecycle-fsm-and-redis-locks.md) | Accepted | Modifying trade approval, 50/30/20 autopilot transitions, or Redis distributed locks |
 | [adr/0006-dual-pk-strategy-and-encrypted-queue-envelopes.md](adr/0006-dual-pk-strategy-and-encrypted-queue-envelopes.md) | Accepted | Adding new DB tables (`BIGINT` vs `UUID` PKs) or queued jobs handling sensitive payloads |
+| [adr/0007-step-risk-sizing-daily-snapshot.md](adr/0007-step-risk-sizing-daily-snapshot.md) | Accepted | Working on `STEP` risk sizing (`risk_sizing_mode`, `risk_balance_step`) or daily 00:00 UTC equity snapshots |
 
 ---
 

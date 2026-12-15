@@ -17,6 +17,7 @@ import {
 } from '@/components/Icons';
 import AppShell from '@/layouts/AppShell';
 import type {
+    AccountEffectiveRiskPreview,
     AuditLogEntry,
     CircuitBreakerStatus,
     ExchangeAccountSummary,
@@ -29,11 +30,14 @@ interface RiskIndexProps {
     trading_profile?: TradingProfile | null;
     exchange_accounts?: ExchangeAccountSummary[];
     risk_statuses?: RiskAccountStatus[];
+    effective_risk_previews?: AccountEffectiveRiskPreview[];
     audit_logs?: AuditLogEntry[];
 }
 
 interface RiskFormData {
     risk_per_trade_pct: string;
+    risk_sizing_mode: 'PERCENT' | 'STEP';
+    risk_balance_step: string;
     daily_loss_limit_pct: string;
     default_leverage: number;
     max_concurrent_trades: number;
@@ -101,6 +105,7 @@ export default function RiskIndex({
     trading_profile: propTradingProfile,
     exchange_accounts = [],
     risk_statuses = [],
+    effective_risk_previews = [],
     audit_logs = [],
 }: RiskIndexProps) {
     const { props } = usePage<SharedPageProps>();
@@ -218,6 +223,8 @@ export default function RiskIndex({
 
     const { data, setData, put, processing, errors, recentlySuccessful } = useForm<RiskFormData>({
         risk_per_trade_pct: String(profile?.risk_per_trade_pct ?? '1.00'),
+        risk_sizing_mode: profile?.risk_sizing_mode === 'STEP' ? 'STEP' : 'PERCENT',
+        risk_balance_step: profile?.risk_balance_step != null ? String(profile.risk_balance_step) : '',
         daily_loss_limit_pct: String(profile?.daily_loss_limit_pct ?? '5.00'),
         default_leverage: profile?.default_leverage ?? 10,
         max_concurrent_trades: profile?.max_concurrent_trades ?? 3,
@@ -225,6 +232,17 @@ export default function RiskIndex({
         default_tp_allocations: normalizeTpAllocations(profile?.default_tp_allocations),
         is_bot_paused: profile?.is_bot_paused ?? false,
     });
+
+    const stepValue = Number(data.risk_balance_step);
+    const isStepValid =
+        data.risk_sizing_mode !== 'STEP' || (Number.isFinite(stepValue) && stepValue >= 1 && stepValue <= 1_000_000);
+
+    const handleSelectRiskMode = (mode: 'PERCENT' | 'STEP') => {
+        setData('risk_sizing_mode', mode);
+        if (mode === 'STEP' && data.risk_balance_step.trim() === '') {
+            setData('risk_balance_step', '100');
+        }
+    };
 
     const riskValue = Number(data.risk_per_trade_pct);
     const dailyLimitValue = Number(data.daily_loss_limit_pct);
@@ -419,6 +437,165 @@ export default function RiskIndex({
                                     {Number.isFinite(riskValue) ? riskValue.toFixed(2) : '0.00'}% &lt;{' '}
                                     {Number.isFinite(dailyLimitValue) ? dailyLimitValue.toFixed(2) : '0.00'}%
                                 </span>
+                            </div>
+
+                            {/* Metode Risk: PERCENT vs STEP (Kelipatan) */}
+                            <div className="rounded-[16px] border border-[rgba(255,255,255,0.07)] bg-surface-alt/60 p-4 space-y-4">
+                                <div className="flex flex-wrap items-start justify-between gap-3">
+                                    <div>
+                                        <h3 className="text-sm font-medium text-fg-primary">Metode Risk</h3>
+                                        <p className="mt-0.5 text-xs text-fg-muted">
+                                            Pilih basis saldo: persentase saldo live atau kelipatan saldo snapshot
+                                            harian (00:00 UTC).
+                                        </p>
+                                    </div>
+                                    <div
+                                        role="group"
+                                        aria-label="Metode Risk"
+                                        className="inline-flex rounded-[10px] border border-[rgba(255,255,255,0.09)] bg-input p-1"
+                                    >
+                                        <button
+                                            type="button"
+                                            onClick={() => handleSelectRiskMode('PERCENT')}
+                                            aria-pressed={data.risk_sizing_mode === 'PERCENT'}
+                                            className={[
+                                                'rounded-[8px] px-3 py-1.5 text-xs font-medium transition-colors',
+                                                data.risk_sizing_mode === 'PERCENT'
+                                                    ? 'bg-accent-300 text-fg-inverse'
+                                                    : 'text-fg-secondary hover:text-fg-primary',
+                                            ].join(' ')}
+                                        >
+                                            Persentase saldo live
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => handleSelectRiskMode('STEP')}
+                                            aria-pressed={data.risk_sizing_mode === 'STEP'}
+                                            className={[
+                                                'rounded-[8px] px-3 py-1.5 text-xs font-medium transition-colors',
+                                                data.risk_sizing_mode === 'STEP'
+                                                    ? 'bg-accent-300 text-fg-inverse'
+                                                    : 'text-fg-secondary hover:text-fg-primary',
+                                            ].join(' ')}
+                                        >
+                                            Kelipatan saldo (snapshot 00:00 UTC)
+                                        </button>
+                                    </div>
+                                </div>
+
+                                {formErrors.risk_sizing_mode && (
+                                    <p role="alert" className="flex items-center gap-1.5 text-xs text-danger-text">
+                                        <AlertCircleIcon className="h-3.5 w-3.5 shrink-0" />
+                                        <span>{formErrors.risk_sizing_mode}</span>
+                                    </p>
+                                )}
+
+                                {data.risk_sizing_mode === 'STEP' && (
+                                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                                        <div>
+                                            <label
+                                                htmlFor="risk_balance_step"
+                                                className="mb-1.5 block text-[13px] font-medium text-[#C4C8DC]"
+                                            >
+                                                Kelipatan (USDT)
+                                            </label>
+                                            <div className="relative">
+                                                <input
+                                                    id="risk_balance_step"
+                                                    name="risk_balance_step"
+                                                    type="number"
+                                                    step="1"
+                                                    min="1"
+                                                    max="1000000"
+                                                    required
+                                                    value={data.risk_balance_step}
+                                                    onChange={(e) => setData('risk_balance_step', e.target.value)}
+                                                    aria-invalid={Boolean(formErrors.risk_balance_step || !isStepValid)}
+                                                    className={[
+                                                        'tabular-metric h-11 w-full rounded-[12px] border bg-input px-3.5 pr-14 text-sm text-fg-primary placeholder:text-fg-muted transition-colors focus:outline-none sm:h-10',
+                                                        formErrors.risk_balance_step || !isStepValid
+                                                            ? 'border-danger focus:border-danger focus:ring-3 focus:ring-[rgba(244,63,94,0.20)]'
+                                                            : 'border-[rgba(255,255,255,0.09)] focus:border-accent-400 focus:ring-3 focus:ring-[rgba(155,130,255,0.24)]',
+                                                    ].join(' ')}
+                                                />
+                                                <span className="pointer-events-none absolute inset-y-0 right-3.5 flex items-center text-xs font-medium text-fg-muted">
+                                                    USDT
+                                                </span>
+                                            </div>
+                                            {formErrors.risk_balance_step && (
+                                                <p
+                                                    role="alert"
+                                                    className="mt-1.5 flex items-center gap-1.5 text-xs text-danger-text"
+                                                >
+                                                    <AlertCircleIcon className="h-3.5 w-3.5 shrink-0" />
+                                                    <span>{formErrors.risk_balance_step}</span>
+                                                </p>
+                                            )}
+                                        </div>
+
+                                        <div className="rounded-[12px] border border-[rgba(255,255,255,0.07)] bg-surface/60 px-3.5 py-2.5 text-xs text-fg-secondary">
+                                            <p className="font-medium text-fg-primary">Simulasi Pembulatan Ke Atas</p>
+                                            {Number.isFinite(stepValue) &&
+                                            stepValue >= 1 &&
+                                            Number.isFinite(riskValue) &&
+                                            riskValue > 0 ? (
+                                                <ul className="tabular-metric mt-1.5 space-y-1 text-fg-muted">
+                                                    <li>
+                                                        $0.01 - ${stepValue.toFixed(2)}: basis ${stepValue.toFixed(2)} =
+                                                        risk ${((stepValue * riskValue) / 100).toFixed(2)}
+                                                    </li>
+                                                    <li>
+                                                        ${(stepValue + 0.01).toFixed(2)} - ${(stepValue * 2).toFixed(2)}
+                                                        : basis ${(stepValue * 2).toFixed(2)} = risk $
+                                                        {((stepValue * 2 * riskValue) / 100).toFixed(2)}
+                                                    </li>
+                                                </ul>
+                                            ) : (
+                                                <p className="mt-1 text-fg-muted">
+                                                    Isi kelipatan antara 1 sampai 1,000,000 USDT untuk melihat simulasi.
+                                                </p>
+                                            )}
+                                        </div>
+                                    </div>
+                                )}
+
+                                {effective_risk_previews.length > 0 && (
+                                    <div className="space-y-2 border-t border-[rgba(255,255,255,0.06)] pt-3">
+                                        <p className="text-xs font-medium text-fg-secondary">
+                                            Preview Risk Efektif Hari Ini (per Akun)
+                                        </p>
+                                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                                            {effective_risk_previews.map((item) => (
+                                                <div
+                                                    key={item.exchange_account_id}
+                                                    className="rounded-[10px] border border-[rgba(255,255,255,0.07)] bg-input px-3 py-2 text-xs"
+                                                >
+                                                    <div className="flex items-center justify-between gap-2">
+                                                        <span className="font-medium text-fg-primary">
+                                                            {item.label}
+                                                        </span>
+                                                        <span className="text-[11px] uppercase text-fg-muted">
+                                                            {item.exchange_code}
+                                                        </span>
+                                                    </div>
+                                                    {item.snapshot_equity != null &&
+                                                    item.risk_basis != null &&
+                                                    item.risk_amount_usdt != null ? (
+                                                        <p className="tabular-metric mt-1 text-fg-secondary">
+                                                            Snapshot 00:00 UTC ${item.snapshot_equity} · Basis $
+                                                            {item.risk_basis} · Risk ${item.risk_amount_usdt}
+                                                        </p>
+                                                    ) : (
+                                                        <p className="mt-1 text-fg-muted">
+                                                            Snapshot dibuat saat 00:00 UTC atau eksekusi pertama hari
+                                                            ini.
+                                                        </p>
+                                                    )}
+                                                </div>
+                                            ))}
+                                        </div>
+                                    </div>
+                                )}
                             </div>
 
                             {/* Leverage, Max Concurrent, Max FOMO */}

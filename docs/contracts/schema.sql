@@ -1091,6 +1091,8 @@ CREATE TABLE public.user_telegram_identities (
 CREATE TABLE public.user_trading_profiles (
     user_id bigint NOT NULL,
     risk_per_trade_pct numeric(5,2) DEFAULT 2.00 NOT NULL,
+    risk_sizing_mode character varying(16) DEFAULT 'PERCENT'::character varying NOT NULL,
+    risk_balance_step numeric(18,2),
     daily_loss_limit_pct numeric(5,2) DEFAULT 5.00 NOT NULL,
     default_leverage integer DEFAULT 10 NOT NULL,
     max_concurrent_trades integer DEFAULT 3 NOT NULL,
@@ -1103,8 +1105,11 @@ CREATE TABLE public.user_trading_profiles (
     CONSTRAINT chk_utp_default_leverage CHECK (((default_leverage >= 1) AND (default_leverage <= 125))),
     CONSTRAINT chk_utp_max_concurrent_trades CHECK (((max_concurrent_trades >= 1) AND (max_concurrent_trades <= 20))),
     CONSTRAINT chk_utp_max_fomo_deviation_pct CHECK (((max_fomo_deviation_pct >= 0.10) AND (max_fomo_deviation_pct <= 5.00))),
+    CONSTRAINT chk_utp_risk_balance_step CHECK (((risk_balance_step IS NULL) OR ((risk_balance_step >= 1.00) AND (risk_balance_step <= 1000000.00)))),
     CONSTRAINT chk_utp_risk_lt_daily_loss CHECK ((risk_per_trade_pct < daily_loss_limit_pct)),
-    CONSTRAINT chk_utp_risk_per_trade_pct CHECK (((risk_per_trade_pct >= 0.10) AND (risk_per_trade_pct <= 10.00)))
+    CONSTRAINT chk_utp_risk_per_trade_pct CHECK (((risk_per_trade_pct >= 0.10) AND (risk_per_trade_pct <= 10.00))),
+    CONSTRAINT chk_utp_risk_sizing_mode CHECK (((risk_sizing_mode)::text = ANY ((ARRAY['PERCENT'::character varying, 'STEP'::character varying])::text[]))),
+    CONSTRAINT chk_utp_step_required CHECK ((((risk_sizing_mode)::text <> 'STEP'::text) OR (risk_balance_step IS NOT NULL)))
 );
 
 
