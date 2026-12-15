@@ -1,4 +1,4 @@
-use app::actions::risk::{compute_loss_pct, record_realized_loss};
+use app::actions::risk::{compute_loss_pct, ensure_daily_equity_snapshot, record_realized_loss};
 use app::models::{DailyRiskLedger, ExchangeAccount, TradeEvent, User, UserTradingProfile};
 use app::services::redis_risk;
 use laravel::model::update;
@@ -593,5 +593,42 @@ async fn api_reset_circuit_breaker_returns_409_bot_paused_when_paused(app: Appli
         .assert_json_path("data.risk_status.circuit_breaker_status", "NORMAL");
 
     redis_risk::clear_circuit_breaker_data(account.id).await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn ensure_daily_equity_snapshot_is_idempotent_and_upgrades_zero(app: Application) -> laravel::Result<()> {
+    let _ = &app;
+    let user = User::factory().create().await?;
+    let account_a = ExchangeAccount::factory()
+        .for_(ExchangeAccount::user, &user)
+        .default_account()
+        .create()
+        .await?;
+    let account_b = ExchangeAccount::factory()
+        .for_(ExchangeAccount::user, &user)
+        .create()
+        .await?;
+
+    let first = ensure_daily_equity_snapshot(user.id, account_a.id, dec("220.00")).await?;
+    assert_eq!(first, dec("220.00"));
+
+    // Subsequent call on same UTC day must not overwrite positive snapshot
+    let second = ensure_daily_equity_snapshot(user.id, account_a.id, dec("180.00")).await?;
+    assert_eq!(second, dec("220.00"));
+
+    // Existing row with starting_equity = 0 should be upgraded
+    let today = laravel::now().date();
+    DailyRiskLedger::create()
+        .user_id(user.id)
+        .exchange_account_id(account_b.id)
+        .trade_date(today)
+        .starting_equity(dec("0.00"))
+        .current_equity(dec("0.00"))
+        .await?;
+
+    let upgraded = ensure_daily_equity_snapshot(user.id, account_b.id, dec("250.00")).await?;
+    assert_eq!(upgraded, dec("250.00"));
+
     Ok(())
 }

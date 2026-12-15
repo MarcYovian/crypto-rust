@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::actions::execution;
-use crate::actions::risk::RiskActionError;
+use crate::actions::risk::{self, RiskActionError};
 use crate::actions::{credentials, lifecycle, settings, signals, telegram as linking};
 use crate::exchange::errors::sanitize_upstream_message;
 use crate::exchange::registry::ConnectorRegistry;
@@ -32,6 +32,7 @@ const ONBOARDING_KEY_TTL_SECS: i64 = 180;
 
 const FLOW_API_KEY: &str = "api_key";
 const FLOW_API_SECRET: &str = "api_secret";
+const FLOW_RISK_STEP: &str = "risk_step_custom";
 
 #[derive(Debug, Deserialize)]
 struct UpdatePayload {
@@ -383,6 +384,26 @@ async fn handle_callback(callback: CallbackQueryPayload) -> laravel::Result<()> 
             };
             set_risk(&user, pct, chat_id).await
         }
+        (Some("risk"), Some("mode")) => {
+            let Some(mode) = parts.next() else {
+                return Ok(());
+            };
+            set_risk_mode(&user, mode, chat_id).await
+        }
+        (Some("risk"), Some("step")) => match parts.next() {
+            Some("custom") => begin_custom_risk_step(&user, chat_id).await,
+            Some(raw) => {
+                let Some(step) = Decimal::from_str(raw).ok() else {
+                    return Ok(());
+                };
+                set_risk_step(&user, step, chat_id).await
+            }
+            None => Ok(()),
+        },
+        (Some("risk"), Some("cancel")) => {
+            clear_state(user.id).await?;
+            show_risk_menu(&user, chat_id).await
+        }
         (Some("risk"), Some("menu")) => show_risk_menu(&user, chat_id).await,
         (Some("nav"), Some("menu")) => send_main_menu(chat_id).await,
         (Some("nav"), Some("positions")) => show_positions(&user, chat_id).await,
@@ -433,17 +454,25 @@ async fn close_trade(user: &User, trade_id: Uuid, chat_id: i64) -> laravel::Resu
     }
 }
 
-async fn set_risk(user: &User, pct: Decimal, chat_id: i64) -> laravel::Result<()> {
-    let profile = UserTradingProfile::find_or_fail(user.id).await?;
-    let input = settings::TradingSettingsInput {
-        risk_per_trade_pct: to_db_decimal(pct)?,
+fn profile_to_settings_input(profile: &UserTradingProfile) -> laravel::Result<settings::TradingSettingsInput> {
+    let risk_pct = to_rust_decimal_or_zero(&profile.risk_per_trade_pct);
+    Ok(settings::TradingSettingsInput {
+        risk_per_trade_pct: to_db_decimal(risk_pct)?,
+        risk_sizing_mode: profile.risk_sizing_mode.clone(),
+        risk_balance_step: profile.risk_balance_step.clone(),
         daily_loss_limit_pct: profile.daily_loss_limit_pct.clone(),
         default_leverage: profile.default_leverage,
         max_concurrent_trades: profile.max_concurrent_trades,
         max_fomo_deviation_pct: profile.max_fomo_deviation_pct.clone(),
         default_tp_allocations: parse_allocations(&profile.default_tp_allocations),
         is_bot_paused: profile.is_bot_paused,
-    };
+    })
+}
+
+async fn set_risk(user: &User, pct: Decimal, chat_id: i64) -> laravel::Result<()> {
+    let profile = UserTradingProfile::find_or_fail(user.id).await?;
+    let mut input = profile_to_settings_input(&profile)?;
+    input.risk_per_trade_pct = to_db_decimal(pct)?;
 
     match settings::update_trading_profile(user, input).await {
         Ok(_) => {
@@ -460,20 +489,94 @@ async fn set_risk(user: &User, pct: Decimal, chat_id: i64) -> laravel::Result<()
     }
 }
 
+async fn set_risk_mode(user: &User, raw_mode: &str, chat_id: i64) -> laravel::Result<()> {
+    let mode = raw_mode.trim().to_ascii_uppercase();
+    if mode != "PERCENT" && mode != "STEP" {
+        return Ok(());
+    }
+
+    let profile = UserTradingProfile::find_or_fail(user.id).await?;
+    if mode == "STEP" && profile.risk_balance_step.is_none() {
+        reply(
+            chat_id,
+            "ℹ️ Pilih preset kelipatan (50 / 100 / 250 / 500 / 1000) atau pilih Kelipatan custom terlebih dahulu.",
+        )
+        .await?;
+        return show_risk_menu(user, chat_id).await;
+    }
+
+    let mut input = profile_to_settings_input(&profile)?;
+    input.risk_sizing_mode = mode.clone();
+
+    match settings::update_trading_profile(user, input).await {
+        Ok(updated) => {
+            let msg = if mode == "STEP" {
+                let step = updated
+                    .risk_balance_step
+                    .as_ref()
+                    .map(|s| to_rust_decimal_or_zero(s).normalize().to_string())
+                    .unwrap_or_else(|| "-".to_owned());
+                format!("✅ Metode risk diubah ke Kelipatan (${step} · snapshot 00:00 UTC).")
+            } else {
+                "✅ Metode risk diubah ke Persentase (saldo live).".to_owned()
+            };
+            reply(chat_id, msg).await
+        }
+        Err(err) => {
+            tracing::warn!(user_id = user.id, error = %err, "Telegram risk mode update failed");
+            reply(chat_id, "❌ Gagal mengubah metode risk.").await
+        }
+    }
+}
+
+async fn set_risk_step(user: &User, step: Decimal, chat_id: i64) -> laravel::Result<()> {
+    let profile = UserTradingProfile::find_or_fail(user.id).await?;
+    let mut input = profile_to_settings_input(&profile)?;
+    input.risk_sizing_mode = "STEP".to_owned();
+    input.risk_balance_step = Some(to_db_decimal(step)?);
+
+    match settings::update_trading_profile(user, input).await {
+        Ok(updated) => {
+            let pct = to_rust_decimal_or_zero(&updated.risk_per_trade_pct).normalize();
+            reply(
+                chat_id,
+                format!(
+                    "✅ Metode risk diubah ke Kelipatan ${} ({}% per trade, snapshot 00:00 UTC).",
+                    step.normalize(),
+                    pct
+                ),
+            )
+            .await
+        }
+        Err(err) => {
+            tracing::warn!(user_id = user.id, error = %err, "Telegram risk step update failed");
+            reply(
+                chat_id,
+                "❌ Gagal menyimpan kelipatan risiko. Pastikan nilainya antara 1 dan 1,000,000 USDT.",
+            )
+            .await
+        }
+    }
+}
+
+async fn begin_custom_risk_step(user: &User, chat_id: i64) -> laravel::Result<()> {
+    set_state(user.id, FLOW_RISK_STEP).await?;
+    let markup = tg::inline_keyboard(vec![vec![("❌ Batal".to_owned(), "risk:cancel".to_owned())]]);
+    tg::send_message_with_markup(
+        chat_id,
+        "✏️ <b>Kelipatan Saldo Custom</b>\n\nKirim angka kelipatan dalam USDT (1 sampai 1000000), contoh: <code>100</code> atau <code>250</code>.",
+        markup,
+    )
+    .await?;
+    Ok(())
+}
+
 async fn toggle_pause(user: &User, chat_id: i64) -> laravel::Result<()> {
     let profile = UserTradingProfile::find_or_fail(user.id).await?;
     let next = !profile.is_bot_paused;
-    let risk_pct = to_rust_decimal_or_zero(&profile.risk_per_trade_pct);
 
-    let input = settings::TradingSettingsInput {
-        risk_per_trade_pct: to_db_decimal(risk_pct)?,
-        daily_loss_limit_pct: profile.daily_loss_limit_pct.clone(),
-        default_leverage: profile.default_leverage,
-        max_concurrent_trades: profile.max_concurrent_trades,
-        max_fomo_deviation_pct: profile.max_fomo_deviation_pct.clone(),
-        default_tp_allocations: parse_allocations(&profile.default_tp_allocations),
-        is_bot_paused: next,
-    };
+    let mut input = profile_to_settings_input(&profile)?;
+    input.is_bot_paused = next;
     let _ = settings::update_trading_profile(user, input).await;
 
     let text = if next {
@@ -497,19 +600,32 @@ async fn show_status(user: &User, chat_id: i64) -> laravel::Result<()> {
     .unwrap_or(0);
 
     let text = match profile {
-        Some(profile) => format!(
-            "📊 <b>Status Akun</b>\n\nNama: {}\nStatus bot: {}\nRisiko/trade: {}%\nLimit harian: {}%\nLeverage: {}\nTrade aktif: {}\n\n<i>Untuk saldo real-time buka dashboard web.</i>",
-            user.name,
-            if profile.is_bot_paused {
-                "⏸ Paused"
+        Some(profile) => {
+            let risk_display = if profile.risk_sizing_mode == "STEP"
+                && let Some(ref step) = profile.risk_balance_step
+            {
+                format!(
+                    "{}% (kelipatan ${})",
+                    profile.risk_per_trade_pct,
+                    to_rust_decimal_or_zero(step).normalize()
+                )
             } else {
-                "▶️ Aktif"
-            },
-            profile.risk_per_trade_pct,
-            profile.daily_loss_limit_pct,
-            profile.default_leverage,
-            open_trades,
-        ),
+                format!("{}%", profile.risk_per_trade_pct)
+            };
+            format!(
+                "📊 <b>Status Akun</b>\n\nNama: {}\nStatus bot: {}\nRisiko/trade: {}\nLimit harian: {}%\nLeverage: {}\nTrade aktif: {}\n\n<i>Untuk saldo real-time buka dashboard web.</i>",
+                user.name,
+                if profile.is_bot_paused {
+                    "⏸ Paused"
+                } else {
+                    "▶️ Aktif"
+                },
+                risk_display,
+                profile.daily_loss_limit_pct,
+                profile.default_leverage,
+                open_trades,
+            )
+        }
         None => format!(
             "📊 <b>Status Akun</b>\n\nNama: {}\nTrade aktif: {}",
             user.name, open_trades
@@ -573,10 +689,46 @@ async fn show_positions(user: &User, chat_id: i64) -> laravel::Result<()> {
 
 async fn show_risk_menu(user: &User, chat_id: i64) -> laravel::Result<()> {
     let profile = UserTradingProfile::find(user.id).await?;
-    let current = profile
-        .as_ref()
-        .map(|p| p.risk_per_trade_pct.to_string())
-        .unwrap_or_else(|| "-".to_owned());
+    let risk_statuses = risk::get_risk_status_for_user(user.id, None).await.unwrap_or_default();
+    let zero = LaravelDecimal::from(0);
+    let default_snapshot = risk_statuses
+        .first()
+        .map(|s| &s.starting_equity)
+        .filter(|eq| **eq > zero);
+
+    let summary = match profile.as_ref() {
+        Some(p) => {
+            let preview = risk::effective_risk_preview(p, default_snapshot);
+            let mode_label = if preview.mode == "STEP" {
+                "Kelipatan (snapshot 00:00 UTC)"
+            } else {
+                "Persentase (saldo live)"
+            };
+            let step_line = preview
+                .step
+                .as_deref()
+                .map(|s| format!("\nKelipatan: ${s}"))
+                .unwrap_or_default();
+            let effective_line = match (
+                preview.snapshot_equity.as_deref(),
+                preview.risk_basis.as_deref(),
+                preview.risk_amount_usdt.as_deref(),
+            ) {
+                (Some(snap), Some(basis), Some(amt)) => {
+                    format!("\nSnapshot hari ini: ${snap} | Basis: ${basis} | Risk efektif: ${amt}")
+                }
+                _ if preview.mode == "STEP" => {
+                    "\nSnapshot hari ini belum tersedia (dibuat saat 00:00 UTC atau eksekusi pertama).".to_owned()
+                }
+                _ => String::new(),
+            };
+            format!(
+                "Risiko saat ini: {}%\nMetode: {}{}{}",
+                preview.risk_pct, mode_label, step_line, effective_line
+            )
+        }
+        None => "Risiko saat ini: -%".to_owned(),
+    };
 
     let markup = tg::inline_keyboard(vec![
         vec![
@@ -585,12 +737,26 @@ async fn show_risk_menu(user: &User, chat_id: i64) -> laravel::Result<()> {
             ("3%".to_owned(), "risk:set:3".to_owned()),
             ("5%".to_owned(), "risk:set:5".to_owned()),
         ],
-        vec![("↩️ Menu".to_owned(), "nav:menu".to_owned())],
+        vec![
+            ("📊 Mode: Persentase".to_owned(), "risk:mode:PERCENT".to_owned()),
+            ("🪜 Mode: Kelipatan".to_owned(), "risk:mode:STEP".to_owned()),
+        ],
+        vec![
+            ("50".to_owned(), "risk:step:50".to_owned()),
+            ("100".to_owned(), "risk:step:100".to_owned()),
+            ("250".to_owned(), "risk:step:250".to_owned()),
+            ("500".to_owned(), "risk:step:500".to_owned()),
+            ("1000".to_owned(), "risk:step:1000".to_owned()),
+        ],
+        vec![
+            ("✏️ Kelipatan custom".to_owned(), "risk:step:custom".to_owned()),
+            ("↩️ Menu".to_owned(), "nav:menu".to_owned()),
+        ],
     ]);
 
     tg::send_message_with_markup(
         chat_id,
-        format!("⚙️ <b>Pengaturan Risiko</b>\n\nRisiko saat ini: {current}%\nPilih risiko per trade:"),
+        format!("⚙️ <b>Pengaturan Risiko</b>\n\n{summary}\n\nPilih persentase, metode, atau kelipatan:"),
         markup,
     )
     .await?;
@@ -713,6 +879,27 @@ async fn handle_wizard(
                     reply(chat_id, format!("❌ Verifikasi gagal: {summary}")).await
                 }
             }
+        }
+        FLOW_RISK_STEP => {
+            let cleaned = text.trim().trim_start_matches('$').replace(',', "");
+            let Ok(step) = Decimal::from_str(&cleaned) else {
+                reply(
+                    chat_id,
+                    "❌ Format angka tidak valid. Kirim angka antara 1 dan 1000000 (contoh: 100).",
+                )
+                .await?;
+                return Ok(());
+            };
+            if step < Decimal::from(1) || step > Decimal::from(1_000_000) {
+                reply(
+                    chat_id,
+                    "❌ Nilai kelipatan harus antara 1 sampai 1000000 USDT.",
+                )
+                .await?;
+                return Ok(());
+            }
+            clear_state(user.id).await?;
+            set_risk_step(user, step, chat_id).await
         }
         _ => {
             clear_state(user.id).await?;

@@ -4,6 +4,7 @@ pub mod backfill_candles;
 mod inspire;
 mod market_ingest;
 mod market_sync;
+mod risk_snapshot;
 pub mod sync_instruments;
 
 use laravel::schedule::{self, Schedule};
@@ -13,4 +14,5 @@ fn schedule(schedule: &mut Schedule) {
     schedule.command("inspire").hourly();
     schedule.command("market:sync-funding").hourly();
     schedule.command("market:sync-open-interest").every_five_minutes();
+    schedule.command("risk:snapshot-equity").daily();
 }

@@ -915,3 +915,78 @@ async fn telegram_bot_ignores_casual_chat_without_creating_signal(app: Applicati
 
     Ok(())
 }
+
+#[laravel::test]
+async fn telegram_risk_step_and_mode_callbacks_preserve_other_settings(app: Application) -> laravel::Result<()> {
+    let _ = &app;
+    let user = User::factory().create().await?;
+    UserTradingProfile::factory()
+        .for_(UserTradingProfile::user, &user)
+        .create()
+        .await?;
+    let tg_user_id = unique_tg_id();
+    let chat_id = tg_user_id + 104;
+    UserTelegramIdentity::factory()
+        .for_(UserTelegramIdentity::user, &user)
+        .state(move |identity, _| identity.telegram_user_id(tg_user_id).telegram_chat_id(chat_id))
+        .create()
+        .await?;
+
+    // 1. risk:step:100 sets mode STEP + step 100
+    let cb_step = telegram_callback_payload(unique_update_id(), "cb-step-100", tg_user_id, chat_id, "risk:step:100");
+    telegram_bot::handle_update(cb_step).await?;
+
+    let profile = UserTradingProfile::find_or_fail(user.id).await?;
+    assert_eq!(profile.risk_sizing_mode, "STEP");
+    assert_eq!(
+        profile.risk_balance_step,
+        Some("100.00".parse::<laravel::numeric::Decimal>()?)
+    );
+
+    // 2. risk:set:3 updates pct to 3% without resetting mode or step
+    let cb_pct = telegram_callback_payload(unique_update_id(), "cb-risk-3", tg_user_id, chat_id, "risk:set:3");
+    telegram_bot::handle_update(cb_pct).await?;
+
+    let profile = UserTradingProfile::find_or_fail(user.id).await?;
+    assert_eq!(profile.risk_per_trade_pct, "3.00".parse::<laravel::numeric::Decimal>()?);
+    assert_eq!(profile.risk_sizing_mode, "STEP");
+    assert_eq!(
+        profile.risk_balance_step,
+        Some("100.00".parse::<laravel::numeric::Decimal>()?)
+    );
+
+    // 3. risk:mode:PERCENT switches back to PERCENT while preserving step
+    let cb_pct_mode =
+        telegram_callback_payload(unique_update_id(), "cb-mode-pct", tg_user_id, chat_id, "risk:mode:PERCENT");
+    telegram_bot::handle_update(cb_pct_mode).await?;
+
+    let profile = UserTradingProfile::find_or_fail(user.id).await?;
+    assert_eq!(profile.risk_sizing_mode, "PERCENT");
+    assert_eq!(
+        profile.risk_balance_step,
+        Some("100.00".parse::<laravel::numeric::Decimal>()?)
+    );
+
+    // 4. risk:step:custom wizard accepts numeric message "250"
+    let cb_custom =
+        telegram_callback_payload(unique_update_id(), "cb-step-custom", tg_user_id, chat_id, "risk:step:custom");
+    telegram_bot::handle_update(cb_custom).await?;
+    let msg_custom = telegram_message_payload(
+        unique_update_id(),
+        tg_user_id,
+        chat_id,
+        Some("step_user"),
+        Some("Step"),
+        "250",
+    );
+    telegram_bot::handle_update(msg_custom).await?;
+
+    let profile = UserTradingProfile::find_or_fail(user.id).await?;
+    assert_eq!(profile.risk_sizing_mode, "STEP");
+    assert_eq!(
+        profile.risk_balance_step,
+        Some("250.00".parse::<laravel::numeric::Decimal>()?)
+    );
+
+    Ok(())
+}

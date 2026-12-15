@@ -69,7 +69,12 @@ export default function DashboardIndex({
 
     const isAccountActive = user?.is_active ?? true;
     const isBotPaused = profile?.is_bot_paused ?? false;
-    const riskPerTrade = formatPercent(profile?.risk_per_trade_pct, '1.00%');
+    const riskPerTradeBase = formatPercent(profile?.risk_per_trade_pct, '1.00%');
+    const isStepMode = profile?.risk_sizing_mode === 'STEP' && profile?.risk_balance_step != null;
+    const riskPerTradeStepLabel = isStepMode
+        ? `step $${Number(profile.risk_balance_step).toLocaleString('en-US', { maximumFractionDigits: 2 })}`
+        : null;
+    const riskPerTrade = riskPerTradeBase;
     const dailyLossLimit = formatPercent(profile?.daily_loss_limit_pct, '5.00%');
     const defaultLeverage = profile?.default_leverage ?? 10;
     const maxConcurrent = profile?.max_concurrent_trades ?? 3;
@@ -185,7 +190,9 @@ export default function DashboardIndex({
                                             {riskPerTrade}
                                         </p>
                                         <p className="mt-1 text-xs text-fg-muted">
-                                            Max {maxConcurrent} concurrent positions
+                                            {riskPerTradeStepLabel
+                                                ? `${riskPerTradeStepLabel} · Max ${maxConcurrent} concurrent`
+                                                : `Max ${maxConcurrent} concurrent positions`}
                                         </p>
                                     </div>
                                 </div>

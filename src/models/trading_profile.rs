@@ -12,6 +12,9 @@ pub struct UserTradingProfile {
     #[default]
     pub risk_per_trade_pct: Decimal,
     #[default]
+    pub risk_sizing_mode: String,
+    pub risk_balance_step: Option<Decimal>,
+    #[default]
     pub daily_loss_limit_pct: Decimal,
     #[default]
     pub default_leverage: i32,
@@ -65,6 +68,8 @@ impl UserTradingProfileFactory {
         create!(UserTradingProfile {
             user: User::factory(),
             risk_per_trade_pct: "2.00".parse::<Decimal>().expect("valid risk_per_trade_pct"),
+            risk_sizing_mode: "PERCENT",
+            risk_balance_step: None::<Decimal>,
             daily_loss_limit_pct: "5.00".parse::<Decimal>().expect("valid daily_loss_limit_pct"),
             default_leverage: 10,
             max_concurrent_trades: 3,
@@ -77,5 +82,13 @@ impl UserTradingProfileFactory {
 
     pub fn paused(self) -> Self {
         self.state(|profile, _| profile.is_bot_paused(true))
+    }
+
+    pub fn step_mode(self, step: Decimal) -> Self {
+        self.state(move |profile, _| {
+            profile
+                .risk_sizing_mode("STEP")
+                .risk_balance_step(Some(step.clone()))
+        })
     }
 }

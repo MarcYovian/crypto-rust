@@ -90,6 +90,13 @@ pub struct UpdateTradingSettingsRequest {
     #[validate(bail, required, DecimalRange::new("0.10", "10.00"), lt(daily_loss_limit_pct))]
     pub risk_per_trade_pct: Decimal,
 
+    #[transform(uppercase)]
+    #[validate(one_of("PERCENT", "STEP"))]
+    pub risk_sizing_mode: Option<String>,
+
+    #[validate(bail, required_if(risk_sizing_mode, "STEP"), DecimalRange::new("1.00", "1000000.00"))]
+    pub risk_balance_step: Option<Decimal>,
+
     #[validate(bail, required, DecimalRange::new("0.50", "50.00"))]
     pub daily_loss_limit_pct: Decimal,
 
@@ -113,6 +120,8 @@ impl From<UpdateTradingSettingsRequest> for TradingSettingsInput {
     fn from(form: UpdateTradingSettingsRequest) -> Self {
         Self {
             risk_per_trade_pct: form.risk_per_trade_pct,
+            risk_sizing_mode: form.risk_sizing_mode.unwrap_or_else(|| "PERCENT".to_owned()),
+            risk_balance_step: form.risk_balance_step,
             daily_loss_limit_pct: form.daily_loss_limit_pct,
             default_leverage: form.default_leverage,
             max_concurrent_trades: form.max_concurrent_trades,
@@ -143,6 +152,26 @@ pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<
     let exchange_accounts = credentials::list_for_user(user.id).await?;
     let risk_statuses = risk::get_risk_status_for_user(user.id, None).await?;
     let audit_logs = risk::list_audit_logs_for_user(user.id, 50).await?;
+    let zero = Decimal::from(0);
+    let effective_risk_previews: Vec<risk::AccountEffectiveRiskPreview> = match trading_profile.as_ref() {
+        Some(profile) => risk_statuses
+            .iter()
+            .map(|status| {
+                let snapshot = if status.starting_equity > zero {
+                    Some(&status.starting_equity)
+                } else {
+                    None
+                };
+                risk::AccountEffectiveRiskPreview {
+                    exchange_account_id: status.exchange_account_id,
+                    exchange_code: status.exchange_code.clone(),
+                    label: status.label.clone(),
+                    preview: risk::effective_risk_preview(profile, snapshot),
+                }
+            })
+            .collect(),
+        None => Vec::new(),
+    };
 
     Ok(inertia::render(
         "Risk/Index",
@@ -150,6 +179,7 @@ pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<
             trading_profile => trading_profile,
             exchange_accounts => exchange_accounts,
             risk_statuses => risk_statuses,
+            effective_risk_previews => effective_risk_previews,
             audit_logs => audit_logs,
         },
     ))

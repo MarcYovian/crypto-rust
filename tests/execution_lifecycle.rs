@@ -12,8 +12,8 @@ use app::exchange::types::{
     OrderStatus, OrderType, PositionSide, SymbolRules, UnifiedOrder, WorkingType,
 };
 use app::models::{
-    ExchangeAccount, Instrument, Order, OrderFill, Signal, SignalTarget, Trade, TradeEvent, TradeTarget, User,
-    UserTradingProfile,
+    DailyRiskLedger, ExchangeAccount, Instrument, Order, OrderFill, Signal, SignalTarget, Trade, TradeEvent,
+    TradeTarget, User, UserTradingProfile,
 };
 use app::services::anti_fomo::FomoAbortReason;
 use app::services::redis_risk;
@@ -746,6 +746,101 @@ async fn max_concurrent_trades_blocks_approval_and_prevents_exchange_orders(app:
     update!(active_trade { status: "CLOSED" }).await?;
     let approved = execution::approve_and_execute_trade(&setup.user, setup.trade.id, &setup.registry).await?;
     assert_eq!(approved.status, "OPEN");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn step_mode_uses_daily_snapshot_and_rounds_up_to_multiple(app: Application) -> laravel::Result<()> {
+    let _ = &app;
+
+    // 1. STEP mode with existing today's ledger starting_equity = 220, step = 100, risk_pct = 2%
+    // Even if live balance dropped intraday to 180, basis = ceil(220/100)*100 = 300 -> risk = $6.00.
+    let setup = setup_pending_trade("LIMIT", dec("1010"), "1000", "900", "1100", "1200", "1300").await?;
+    setup.mock.set_account_snapshot(AccountSnapshot {
+        total_margin_balance: dec("180"),
+        available_balance: dec("180"),
+        wallet_balance: dec("180"),
+        unrealized_pnl: Decimal::ZERO,
+        total_initial_margin: Decimal::ZERO,
+        total_maint_margin: Decimal::ZERO,
+        can_trade: true,
+        multi_assets_margin: false,
+        update_time_ms: Some(1_767_300_000_000),
+    });
+
+    let mut profile = UserTradingProfile::find_or_fail(setup.user.id).await?;
+    update!(profile {
+        risk_per_trade_pct: db_dec("2.00"),
+        risk_sizing_mode: "STEP",
+        risk_balance_step: Some(db_dec("100.00")),
+    })
+    .await?;
+
+    let today = laravel::now().date();
+    DailyRiskLedger::create()
+        .user_id(setup.user.id)
+        .exchange_account_id(setup.account.id)
+        .trade_date(today)
+        .starting_equity(db_dec("220.00"))
+        .current_equity(db_dec("180.00"))
+        .await?;
+
+    let executed = execution::approve_and_execute_trade(&setup.user, setup.trade.id, &setup.registry).await?;
+    assert_eq!(executed.risk_amount_usdt, db_dec("6"));
+
+    // 2. STEP mode WITHOUT today's ledger captures live balance (200.01) -> basis 300 -> risk = $6.00
+    let fallback_setup = setup_pending_trade("LIMIT", dec("1010"), "1000", "900", "1100", "1200", "1300").await?;
+    fallback_setup.mock.set_account_snapshot(AccountSnapshot {
+        total_margin_balance: dec("200.01"),
+        available_balance: dec("200.01"),
+        wallet_balance: dec("200.01"),
+        unrealized_pnl: Decimal::ZERO,
+        total_initial_margin: Decimal::ZERO,
+        total_maint_margin: Decimal::ZERO,
+        can_trade: true,
+        multi_assets_margin: false,
+        update_time_ms: Some(1_767_300_000_000),
+    });
+
+    let mut fallback_profile = UserTradingProfile::find_or_fail(fallback_setup.user.id).await?;
+    update!(fallback_profile {
+        risk_per_trade_pct: db_dec("2.00"),
+        risk_sizing_mode: "STEP",
+        risk_balance_step: Some(db_dec("100.00")),
+    })
+    .await?;
+
+    let executed_fallback =
+        execution::approve_and_execute_trade(&fallback_setup.user, fallback_setup.trade.id, &fallback_setup.registry)
+            .await?;
+    assert_eq!(executed_fallback.risk_amount_usdt, db_dec("6"));
+
+    let created_ledger = DailyRiskLedger::query()
+        .filter(
+            DailyRiskLedger::exchange_account_id.eq(fallback_setup.account.id) & DailyRiskLedger::trade_date.eq(today),
+        )
+        .first()
+        .await?
+        .expect("fallback execution must persist today's ledger snapshot");
+    assert_eq!(created_ledger.starting_equity, db_dec("200.01"));
+
+    // 3. PERCENT mode still uses live total_margin_balance (180 * 2% = $3.60)
+    let pct_setup = setup_pending_trade("LIMIT", dec("1010"), "1000", "900", "1100", "1200", "1300").await?;
+    pct_setup.mock.set_account_snapshot(AccountSnapshot {
+        total_margin_balance: dec("180"),
+        available_balance: dec("180"),
+        wallet_balance: dec("180"),
+        unrealized_pnl: Decimal::ZERO,
+        total_initial_margin: Decimal::ZERO,
+        total_maint_margin: Decimal::ZERO,
+        can_trade: true,
+        multi_assets_margin: false,
+        update_time_ms: Some(1_767_300_000_000),
+    });
+    let executed_pct =
+        execution::approve_and_execute_trade(&pct_setup.user, pct_setup.trade.id, &pct_setup.registry).await?;
+    assert_eq!(executed_pct.risk_amount_usdt, db_dec("3.6"));
 
     Ok(())
 }

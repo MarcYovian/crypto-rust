@@ -838,3 +838,112 @@ async fn password_update_rate_limits_repeated_attempts_with_429(app: Application
 
     Ok(())
 }
+
+#[laravel::test]
+async fn api_users_settings_step_sizing_mode_validation_and_persistence(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    UserTradingProfile::factory()
+        .for_(UserTradingProfile::user, &user)
+        .create()
+        .await?;
+
+    // STEP without risk_balance_step -> 422
+    app.put("/api/v1/users/settings")
+        .acting_as(&user)
+        .json(json!({
+            "risk_per_trade_pct": "2.00",
+            "risk_sizing_mode": "STEP",
+            "risk_balance_step": null,
+            "daily_loss_limit_pct": "5.00",
+            "default_leverage": 10,
+            "max_concurrent_trades": 3,
+            "max_fomo_deviation_pct": "1.50",
+            "default_tp_allocations": ["50.00", "30.00", "20.00"],
+            "is_bot_paused": false,
+        }))
+        .await
+        .assert_invalid(&["risk_balance_step"]);
+
+    // Out-of-range step -> 422
+    for bad_step in ["0.99", "1000000.01"] {
+        app.put("/api/v1/users/settings")
+            .acting_as(&user)
+            .json(json!({
+                "risk_per_trade_pct": "2.00",
+                "risk_sizing_mode": "STEP",
+                "risk_balance_step": bad_step,
+                "daily_loss_limit_pct": "5.00",
+                "default_leverage": 10,
+                "max_concurrent_trades": 3,
+                "max_fomo_deviation_pct": "1.50",
+                "default_tp_allocations": ["50.00", "30.00", "20.00"],
+                "is_bot_paused": false,
+            }))
+            .await
+            .assert_invalid(&["risk_balance_step"]);
+    }
+
+    // Invalid mode -> 422
+    app.put("/api/v1/users/settings")
+        .acting_as(&user)
+        .json(json!({
+            "risk_per_trade_pct": "2.00",
+            "risk_sizing_mode": "UNKNOWN",
+            "risk_balance_step": "100.00",
+            "daily_loss_limit_pct": "5.00",
+            "default_leverage": 10,
+            "max_concurrent_trades": 3,
+            "max_fomo_deviation_pct": "1.50",
+            "default_tp_allocations": ["50.00", "30.00", "20.00"],
+            "is_bot_paused": false,
+        }))
+        .await
+        .assert_invalid(&["risk_sizing_mode"]);
+
+    // Valid STEP + 100.00 -> 200 and persisted
+    app.put("/api/v1/users/settings")
+        .acting_as(&user)
+        .json(json!({
+            "risk_per_trade_pct": "2.00",
+            "risk_sizing_mode": "STEP",
+            "risk_balance_step": "100.00",
+            "daily_loss_limit_pct": "5.00",
+            "default_leverage": 10,
+            "max_concurrent_trades": 3,
+            "max_fomo_deviation_pct": "1.50",
+            "default_tp_allocations": ["50.00", "30.00", "20.00"],
+            "is_bot_paused": false,
+        }))
+        .await
+        .assert_status(200)
+        .assert_json_path("data.trading_profile.risk_sizing_mode", "STEP")
+        .assert_json_path("data.trading_profile.risk_balance_step", "100.00");
+
+    let profile = UserTradingProfile::find_or_fail(user.id).await?;
+    assert_eq!(profile.risk_sizing_mode, "STEP");
+    assert_eq!(profile.risk_balance_step, Some("100.00".parse::<Decimal>()?));
+
+    // Switching back to PERCENT while preserving step works
+    app.put("/api/v1/users/settings")
+        .acting_as(&user)
+        .json(json!({
+            "risk_per_trade_pct": "2.00",
+            "risk_sizing_mode": "PERCENT",
+            "risk_balance_step": "100.00",
+            "daily_loss_limit_pct": "5.00",
+            "default_leverage": 10,
+            "max_concurrent_trades": 3,
+            "max_fomo_deviation_pct": "1.50",
+            "default_tp_allocations": ["50.00", "30.00", "20.00"],
+            "is_bot_paused": false,
+        }))
+        .await
+        .assert_status(200)
+        .assert_json_path("data.trading_profile.risk_sizing_mode", "PERCENT");
+
+    let profile = UserTradingProfile::find_or_fail(user.id).await?;
+    assert_eq!(profile.risk_sizing_mode, "PERCENT");
+    assert_eq!(profile.risk_balance_step, Some("100.00".parse::<Decimal>()?));
+
+    Ok(())
+}
