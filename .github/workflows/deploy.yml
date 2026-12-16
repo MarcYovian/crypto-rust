@@ -126,11 +126,11 @@ jobs:
                   docker compose up -d postgres redis
 
                   echo "[4/6] Running database migrations..."
-                  docker compose run --rm app /app/crypto-rust migrate --force
+                  docker compose run --rm -T app /app/crypto-rust migrate --force < /dev/null
 
                   if [ "${RUN_INSTRUMENTS_SYNC}" = "true" ]; then
                       echo "[4b/6] Syncing Binance USD-M instruments..."
-                      docker compose run --rm app /app/crypto-rust instruments:sync-binance-usdm
+                      docker compose run --rm -T app /app/crypto-rust instruments:sync-binance-usdm < /dev/null
                   fi
 
                   echo "[5/6] Starting application & workers..."
