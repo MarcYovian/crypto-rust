@@ -439,48 +439,114 @@ export default function RiskIndex({
                                 </span>
                             </div>
 
-                            {/* Metode Risk: PERCENT vs STEP (Kelipatan) */}
-                            <div className="rounded-[16px] border border-[rgba(255,255,255,0.07)] bg-surface-alt/60 p-4 space-y-4">
-                                <div className="flex flex-wrap items-start justify-between gap-3">
-                                    <div>
-                                        <h3 className="text-sm font-medium text-fg-primary">Metode Risk</h3>
-                                        <p className="mt-0.5 text-xs text-fg-muted">
-                                            Pilih basis saldo: persentase saldo live atau kelipatan saldo snapshot
-                                            harian (00:00 UTC).
-                                        </p>
-                                    </div>
-                                    <div
-                                        role="group"
-                                        aria-label="Metode Risk"
-                                        className="inline-flex rounded-[10px] border border-[rgba(255,255,255,0.09)] bg-input p-1"
+                            {/* Risk Sizing Method: PERCENT vs STEP */}
+                            <div className="space-y-4 rounded-[16px] border border-[rgba(255,255,255,0.07)] bg-surface-alt/60 p-4">
+                                <div>
+                                    <h3 className="text-sm font-medium text-fg-primary">Risk Sizing Method</h3>
+                                    <p className="mt-0.5 text-xs text-fg-muted">
+                                        Choose how position risk is calculated: live equity percentage or daily rounded
+                                        balance steps.
+                                    </p>
+                                </div>
+
+                                <div
+                                    role="radiogroup"
+                                    aria-label="Risk Sizing Method"
+                                    className="grid grid-cols-1 gap-3 sm:grid-cols-2"
+                                >
+                                    <button
+                                        type="button"
+                                        role="radio"
+                                        aria-checked={data.risk_sizing_mode === 'PERCENT'}
+                                        onClick={() => handleSelectRiskMode('PERCENT')}
+                                        className={[
+                                            'flex min-h-[44px] items-start gap-3 rounded-[12px] border p-3.5 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-400',
+                                            data.risk_sizing_mode === 'PERCENT'
+                                                ? 'border-[rgba(167,139,250,0.38)] bg-[rgba(124,92,255,0.14)]'
+                                                : 'border-[rgba(255,255,255,0.08)] bg-input/70 hover:border-[rgba(255,255,255,0.16)]',
+                                        ].join(' ')}
                                     >
-                                        <button
-                                            type="button"
-                                            onClick={() => handleSelectRiskMode('PERCENT')}
-                                            aria-pressed={data.risk_sizing_mode === 'PERCENT'}
+                                        <span
+                                            aria-hidden="true"
                                             className={[
-                                                'rounded-[8px] px-3 py-1.5 text-xs font-medium transition-colors',
+                                                'mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border transition-colors',
                                                 data.risk_sizing_mode === 'PERCENT'
-                                                    ? 'bg-accent-300 text-fg-inverse'
-                                                    : 'text-fg-secondary hover:text-fg-primary',
+                                                    ? 'border-accent-400 bg-accent-500'
+                                                    : 'border-[rgba(255,255,255,0.22)] bg-transparent',
                                             ].join(' ')}
                                         >
-                                            Persentase saldo live
-                                        </button>
-                                        <button
-                                            type="button"
-                                            onClick={() => handleSelectRiskMode('STEP')}
-                                            aria-pressed={data.risk_sizing_mode === 'STEP'}
+                                            {data.risk_sizing_mode === 'PERCENT' && (
+                                                <span className="h-1.5 w-1.5 rounded-full bg-white" />
+                                            )}
+                                        </span>
+                                        <div className="min-w-0 flex-1">
+                                            <div className="flex items-center justify-between gap-2">
+                                                <span className="text-[13px] font-medium text-fg-primary">
+                                                    Live Balance (%)
+                                                </span>
+                                                <span
+                                                    className={[
+                                                        'shrink-0 rounded-[6px] border px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide',
+                                                        data.risk_sizing_mode === 'PERCENT'
+                                                            ? 'border-[rgba(167,139,250,0.38)] bg-[rgba(124,92,255,0.18)] text-accent-300'
+                                                            : 'border-[rgba(255,255,255,0.08)] bg-surface/60 text-fg-muted',
+                                                    ].join(' ')}
+                                                >
+                                                    Dynamic
+                                                </span>
+                                            </div>
+                                            <p className="mt-1 text-xs leading-relaxed text-fg-muted">
+                                                Calculate risk directly from real-time equity at execution.
+                                            </p>
+                                        </div>
+                                    </button>
+
+                                    <button
+                                        type="button"
+                                        role="radio"
+                                        aria-checked={data.risk_sizing_mode === 'STEP'}
+                                        onClick={() => handleSelectRiskMode('STEP')}
+                                        className={[
+                                            'flex min-h-[44px] items-start gap-3 rounded-[12px] border p-3.5 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-400',
+                                            data.risk_sizing_mode === 'STEP'
+                                                ? 'border-[rgba(167,139,250,0.38)] bg-[rgba(124,92,255,0.14)]'
+                                                : 'border-[rgba(255,255,255,0.08)] bg-input/70 hover:border-[rgba(255,255,255,0.16)]',
+                                        ].join(' ')}
+                                    >
+                                        <span
+                                            aria-hidden="true"
                                             className={[
-                                                'rounded-[8px] px-3 py-1.5 text-xs font-medium transition-colors',
+                                                'mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border transition-colors',
                                                 data.risk_sizing_mode === 'STEP'
-                                                    ? 'bg-accent-300 text-fg-inverse'
-                                                    : 'text-fg-secondary hover:text-fg-primary',
+                                                    ? 'border-accent-400 bg-accent-500'
+                                                    : 'border-[rgba(255,255,255,0.22)] bg-transparent',
                                             ].join(' ')}
                                         >
-                                            Kelipatan saldo (snapshot 00:00 UTC)
-                                        </button>
-                                    </div>
+                                            {data.risk_sizing_mode === 'STEP' && (
+                                                <span className="h-1.5 w-1.5 rounded-full bg-white" />
+                                            )}
+                                        </span>
+                                        <div className="min-w-0 flex-1">
+                                            <div className="flex items-center justify-between gap-2">
+                                                <span className="text-[13px] font-medium text-fg-primary">
+                                                    Daily Step (00:00 UTC)
+                                                </span>
+                                                <span
+                                                    className={[
+                                                        'shrink-0 rounded-[6px] border px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide',
+                                                        data.risk_sizing_mode === 'STEP'
+                                                            ? 'border-[rgba(167,139,250,0.38)] bg-[rgba(124,92,255,0.18)] text-accent-300'
+                                                            : 'border-[rgba(255,255,255,0.08)] bg-surface/60 text-fg-muted',
+                                                    ].join(' ')}
+                                                >
+                                                    Fixed Daily
+                                                </span>
+                                            </div>
+                                            <p className="mt-1 text-xs leading-relaxed text-fg-muted">
+                                                Round 00:00 UTC snapshot equity up to the nearest USDT step.
+                                            </p>
+                                        </div>
+                                    </button>
                                 </div>
 
                                 {formErrors.risk_sizing_mode && (
@@ -491,104 +557,188 @@ export default function RiskIndex({
                                 )}
 
                                 {data.risk_sizing_mode === 'STEP' && (
-                                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                                        <div>
-                                            <label
-                                                htmlFor="risk_balance_step"
-                                                className="mb-1.5 block text-[13px] font-medium text-[#C4C8DC]"
-                                            >
-                                                Kelipatan (USDT)
-                                            </label>
-                                            <div className="relative">
-                                                <input
-                                                    id="risk_balance_step"
-                                                    name="risk_balance_step"
-                                                    type="number"
-                                                    step="1"
-                                                    min="1"
-                                                    max="1000000"
-                                                    required
-                                                    value={data.risk_balance_step}
-                                                    onChange={(e) => setData('risk_balance_step', e.target.value)}
-                                                    aria-invalid={Boolean(formErrors.risk_balance_step || !isStepValid)}
-                                                    className={[
-                                                        'tabular-metric h-11 w-full rounded-[12px] border bg-input px-3.5 pr-14 text-sm text-fg-primary placeholder:text-fg-muted transition-colors focus:outline-none sm:h-10',
-                                                        formErrors.risk_balance_step || !isStepValid
-                                                            ? 'border-danger focus:border-danger focus:ring-3 focus:ring-[rgba(244,63,94,0.20)]'
-                                                            : 'border-[rgba(255,255,255,0.09)] focus:border-accent-400 focus:ring-3 focus:ring-[rgba(155,130,255,0.24)]',
-                                                    ].join(' ')}
-                                                />
-                                                <span className="pointer-events-none absolute inset-y-0 right-3.5 flex items-center text-xs font-medium text-fg-muted">
-                                                    USDT
-                                                </span>
-                                            </div>
-                                            {formErrors.risk_balance_step && (
-                                                <p
-                                                    role="alert"
-                                                    className="mt-1.5 flex items-center gap-1.5 text-xs text-danger-text"
+                                    <div className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-12">
+                                        <div className="flex flex-col justify-between lg:col-span-5">
+                                            <div>
+                                                <label
+                                                    htmlFor="risk_balance_step"
+                                                    className="mb-1.5 block text-[13px] font-medium text-[#C4C8DC]"
                                                 >
-                                                    <AlertCircleIcon className="h-3.5 w-3.5 shrink-0" />
-                                                    <span>{formErrors.risk_balance_step}</span>
-                                                </p>
-                                            )}
+                                                    Step Size (USDT)
+                                                </label>
+                                                <div className="relative">
+                                                    <input
+                                                        id="risk_balance_step"
+                                                        name="risk_balance_step"
+                                                        type="number"
+                                                        step="1"
+                                                        min="1"
+                                                        max="1000000"
+                                                        required
+                                                        value={data.risk_balance_step}
+                                                        onChange={(e) => setData('risk_balance_step', e.target.value)}
+                                                        aria-invalid={Boolean(
+                                                            formErrors.risk_balance_step || !isStepValid,
+                                                        )}
+                                                        className={[
+                                                            'tabular-metric h-11 w-full rounded-[12px] border bg-input px-3.5 pr-14 text-sm text-fg-primary placeholder:text-fg-muted transition-colors focus:outline-none sm:h-10',
+                                                            formErrors.risk_balance_step || !isStepValid
+                                                                ? 'border-danger focus:border-danger focus:ring-3 focus:ring-[rgba(244,63,94,0.20)]'
+                                                                : 'border-[rgba(255,255,255,0.09)] focus:border-accent-400 focus:ring-3 focus:ring-[rgba(155,130,255,0.24)]',
+                                                        ].join(' ')}
+                                                    />
+                                                    <span className="pointer-events-none absolute inset-y-0 right-3.5 flex items-center text-xs font-medium text-fg-muted">
+                                                        USDT
+                                                    </span>
+                                                </div>
+                                                {formErrors.risk_balance_step && (
+                                                    <p
+                                                        role="alert"
+                                                        className="mt-1.5 flex items-center gap-1.5 text-xs text-danger-text"
+                                                    >
+                                                        <AlertCircleIcon className="h-3.5 w-3.5 shrink-0" />
+                                                        <span>{formErrors.risk_balance_step}</span>
+                                                    </p>
+                                                )}
+                                            </div>
+
+                                            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                                                {(['50', '100', '250', '500'] as const).map((preset) => {
+                                                    const isActivePreset =
+                                                        Number.isFinite(stepValue) && stepValue === Number(preset);
+                                                    return (
+                                                        <button
+                                                            key={preset}
+                                                            type="button"
+                                                            onClick={() => setData('risk_balance_step', preset)}
+                                                            className={[
+                                                                'tabular-metric rounded-[8px] border px-2.5 py-1 text-xs font-medium transition-colors',
+                                                                isActivePreset
+                                                                    ? 'border-[rgba(167,139,250,0.38)] bg-[rgba(124,92,255,0.14)] text-accent-300'
+                                                                    : 'border-[rgba(255,255,255,0.08)] bg-input/70 text-fg-secondary hover:border-[rgba(255,255,255,0.16)] hover:text-fg-primary',
+                                                            ].join(' ')}
+                                                        >
+                                                            {preset} USDT
+                                                        </button>
+                                                    );
+                                                })}
+                                            </div>
                                         </div>
 
-                                        <div className="rounded-[12px] border border-[rgba(255,255,255,0.07)] bg-surface/60 px-3.5 py-2.5 text-xs text-fg-secondary">
-                                            <p className="font-medium text-fg-primary">Simulasi Pembulatan Ke Atas</p>
-                                            {Number.isFinite(stepValue) &&
-                                            stepValue >= 1 &&
-                                            Number.isFinite(riskValue) &&
-                                            riskValue > 0 ? (
-                                                <ul className="tabular-metric mt-1.5 space-y-1 text-fg-muted">
-                                                    <li>
-                                                        $0.01 - ${stepValue.toFixed(2)}: basis ${stepValue.toFixed(2)} =
-                                                        risk ${((stepValue * riskValue) / 100).toFixed(2)}
-                                                    </li>
-                                                    <li>
-                                                        ${(stepValue + 0.01).toFixed(2)} - ${(stepValue * 2).toFixed(2)}
-                                                        : basis ${(stepValue * 2).toFixed(2)} = risk $
-                                                        {((stepValue * 2 * riskValue) / 100).toFixed(2)}
-                                                    </li>
-                                                </ul>
-                                            ) : (
-                                                <p className="mt-1 text-fg-muted">
-                                                    Isi kelipatan antara 1 sampai 1,000,000 USDT untuk melihat simulasi.
-                                                </p>
-                                            )}
+                                        <div className="flex flex-col lg:col-span-7">
+                                            <span className="mb-1.5 block text-[13px] font-medium text-[#C4C8DC]">
+                                                Rounding Simulation
+                                            </span>
+                                            <div className="flex-1 rounded-[12px] border border-[rgba(255,255,255,0.07)] bg-surface/70 p-3">
+                                                {Number.isFinite(stepValue) &&
+                                                stepValue >= 1 &&
+                                                stepValue <= 1_000_000 &&
+                                                Number.isFinite(riskValue) &&
+                                                riskValue > 0 ? (
+                                                    <div className="space-y-1.5 text-xs">
+                                                        <div className="grid grid-cols-3 gap-2 border-b border-[rgba(255,255,255,0.06)] pb-1.5 text-[11px] font-medium text-fg-muted">
+                                                            <span>Balance Range</span>
+                                                            <span className="text-right">Effective Basis</span>
+                                                            <span className="text-right">Risk / Trade</span>
+                                                        </div>
+                                                        <div className="tabular-metric grid grid-cols-3 items-center gap-2 py-0.5">
+                                                            <span className="text-fg-secondary">
+                                                                $0.01 - ${stepValue.toFixed(2)}
+                                                            </span>
+                                                            <span className="text-right text-fg-primary">
+                                                                ${stepValue.toFixed(2)}
+                                                            </span>
+                                                            <span className="text-right font-semibold text-success-text">
+                                                                ${((stepValue * riskValue) / 100).toFixed(2)}
+                                                            </span>
+                                                        </div>
+                                                        <div className="tabular-metric grid grid-cols-3 items-center gap-2 py-0.5">
+                                                            <span className="text-fg-secondary">
+                                                                ${(stepValue + 0.01).toFixed(2)} - $
+                                                                {(stepValue * 2).toFixed(2)}
+                                                            </span>
+                                                            <span className="text-right text-fg-primary">
+                                                                ${(stepValue * 2).toFixed(2)}
+                                                            </span>
+                                                            <span className="text-right font-semibold text-success-text">
+                                                                ${((stepValue * 2 * riskValue) / 100).toFixed(2)}
+                                                            </span>
+                                                        </div>
+                                                    </div>
+                                                ) : (
+                                                    <p className="text-xs text-fg-muted">
+                                                        Enter a step between 1 and 1,000,000 USDT to preview rounding
+                                                        tiers.
+                                                    </p>
+                                                )}
+                                            </div>
                                         </div>
                                     </div>
                                 )}
 
                                 {effective_risk_previews.length > 0 && (
-                                    <div className="space-y-2 border-t border-[rgba(255,255,255,0.06)] pt-3">
-                                        <p className="text-xs font-medium text-fg-secondary">
-                                            Preview Risk Efektif Hari Ini (per Akun)
-                                        </p>
-                                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                                    <div className="space-y-2.5 border-t border-[rgba(255,255,255,0.06)] pt-3.5">
+                                        <div className="flex items-center gap-2">
+                                            <p className="text-xs font-medium text-fg-secondary">
+                                                Today&apos;s Effective Risk Preview
+                                            </p>
+                                            <span className="rounded-[6px] border border-[rgba(255,255,255,0.08)] bg-surface/60 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-fg-muted">
+                                                Per Account
+                                            </span>
+                                        </div>
+                                        <div
+                                            className={
+                                                effective_risk_previews.length === 1
+                                                    ? 'grid grid-cols-1 gap-2.5'
+                                                    : 'grid grid-cols-1 gap-2.5 sm:grid-cols-2'
+                                            }
+                                        >
                                             {effective_risk_previews.map((item) => (
                                                 <div
                                                     key={item.exchange_account_id}
-                                                    className="rounded-[10px] border border-[rgba(255,255,255,0.07)] bg-input px-3 py-2 text-xs"
+                                                    className="rounded-[12px] border border-[rgba(255,255,255,0.07)] bg-input/80 p-3.5 text-xs"
                                                 >
                                                     <div className="flex items-center justify-between gap-2">
                                                         <span className="font-medium text-fg-primary">
                                                             {item.label}
                                                         </span>
-                                                        <span className="text-[11px] uppercase text-fg-muted">
+                                                        <span className="rounded-[6px] border border-[rgba(255,255,255,0.08)] bg-surface/60 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-fg-muted">
                                                             {item.exchange_code}
                                                         </span>
                                                     </div>
                                                     {item.snapshot_equity != null &&
                                                     item.risk_basis != null &&
                                                     item.risk_amount_usdt != null ? (
-                                                        <p className="tabular-metric mt-1 text-fg-secondary">
-                                                            Snapshot 00:00 UTC ${item.snapshot_equity} · Basis $
-                                                            {item.risk_basis} · Risk ${item.risk_amount_usdt}
-                                                        </p>
+                                                        <div className="mt-2.5 grid grid-cols-3 gap-3 border-t border-[rgba(255,255,255,0.06)] pt-2.5">
+                                                            <div>
+                                                                <p className="text-[11px] text-fg-muted">
+                                                                    00:00 UTC Snapshot
+                                                                </p>
+                                                                <p className="tabular-metric mt-0.5 font-medium text-fg-primary">
+                                                                    ${item.snapshot_equity}
+                                                                </p>
+                                                            </div>
+                                                            <div>
+                                                                <p className="text-[11px] text-fg-muted">
+                                                                    Effective Basis
+                                                                </p>
+                                                                <p className="tabular-metric mt-0.5 font-medium text-fg-primary">
+                                                                    ${item.risk_basis}
+                                                                </p>
+                                                            </div>
+                                                            <div>
+                                                                <p className="text-[11px] text-fg-muted">
+                                                                    Risk / Trade
+                                                                </p>
+                                                                <p className="tabular-metric mt-0.5 font-semibold text-success-text">
+                                                                    ${item.risk_amount_usdt}
+                                                                </p>
+                                                            </div>
+                                                        </div>
                                                     ) : (
-                                                        <p className="mt-1 text-fg-muted">
-                                                            Snapshot dibuat saat 00:00 UTC atau eksekusi pertama hari
-                                                            ini.
+                                                        <p className="mt-2 text-xs text-fg-muted">
+                                                            Snapshot will be captured at 00:00 UTC or on today&apos;s
+                                                            first execution.
                                                         </p>
                                                     )}
                                                 </div>
