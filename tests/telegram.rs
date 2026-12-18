@@ -1000,3 +1000,422 @@ async fn telegram_risk_step_and_mode_callbacks_preserve_other_settings(app: Appl
 
     Ok(())
 }
+
+// Production default (unset flag => closed) is covered by the parse_open_registration unit test;
+// refresh_database refuses APP_ENV=production, so this exercises the closed gate end-to-end.
+#[tokio::test]
+async fn closed_registration_blocks_unauthenticated_start_auto_provisioning() -> laravel::Result<()> {
+    let app = app::testing::configure()
+        .with_env("TELEGRAM_OPEN_REGISTRATION", "false")
+        .create();
+
+    app.scope(async || {
+        let tg_user_id = unique_tg_id();
+        let update = telegram_message_payload(
+            unique_update_id(),
+            tg_user_id,
+            tg_user_id,
+            Some("prod_stranger"),
+            Some("Stranger"),
+            "/start",
+        );
+
+        telegram_bot::handle_update(update).await?;
+
+        assert_eq!(User::query().count().await?, 0);
+        assert_eq!(UserTelegramIdentity::query().count().await?, 0);
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn unlink_then_start_rebinds_existing_user_without_multiplying_rows(app: Application) -> laravel::Result<()> {
+    let _ = &app;
+    let tg_user_id = unique_tg_id();
+    let chat_id = tg_user_id + 150;
+
+    telegram_bot::handle_update(telegram_message_payload(
+        unique_update_id(),
+        tg_user_id,
+        chat_id,
+        Some("repeat_starter"),
+        Some("Repeat"),
+        "/start",
+    ))
+    .await?;
+
+    let first_identity = UserTelegramIdentity::query()
+        .filter(UserTelegramIdentity::telegram_user_id.eq(tg_user_id))
+        .first_or_fail()
+        .await?;
+    let original_user_id = first_identity.user_id;
+    assert_eq!(User::query().count().await?, 1);
+
+    telegram_bot::handle_update(telegram_message_payload(
+        unique_update_id(),
+        tg_user_id,
+        chat_id,
+        Some("repeat_starter"),
+        Some("Repeat"),
+        "/unlink",
+    ))
+    .await?;
+    assert!(UserTelegramIdentity::find(original_user_id).await?.is_none());
+
+    telegram_bot::handle_update(telegram_message_payload(
+        unique_update_id(),
+        tg_user_id,
+        chat_id,
+        Some("repeat_starter"),
+        Some("Repeat"),
+        "/start",
+    ))
+    .await?;
+
+    assert_eq!(User::query().count().await?, 1);
+    let rebound = UserTelegramIdentity::query()
+        .filter(UserTelegramIdentity::telegram_user_id.eq(tg_user_id))
+        .first_or_fail()
+        .await?;
+    assert_eq!(rebound.user_id, original_user_id);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn inactive_telegram_identity_is_rejected_by_bot(app: Application) -> laravel::Result<()> {
+    let _ = &app;
+    let user = User::factory().create().await?;
+    UserTradingProfile::factory()
+        .for_(UserTradingProfile::user, &user)
+        .create()
+        .await?;
+    let tg_user_id = unique_tg_id();
+    let chat_id = tg_user_id + 160;
+    UserTelegramIdentity::factory()
+        .for_(UserTelegramIdentity::user, &user)
+        .inactive()
+        .state(move |identity, _| identity.telegram_user_id(tg_user_id).telegram_chat_id(chat_id))
+        .create()
+        .await?;
+
+    // Sending a signal from an inactive identity must not parse or persist any signal.
+    telegram_bot::handle_update(telegram_message_payload(
+        unique_update_id(),
+        tg_user_id,
+        chat_id,
+        Some("inactive_user"),
+        Some("Inactive"),
+        "BTCUSDT LONG\nEntry: 95000\nSL: 93000\nTP1: 97000\nLeverage: 10x",
+    ))
+    .await?;
+    assert_eq!(Signal::query().filter(Signal::user_id.eq(user.id)).count().await?, 0);
+
+    // Sending /start from an inactive identity must not reactivate it or mint a second user.
+    telegram_bot::handle_update(telegram_message_payload(
+        unique_update_id(),
+        tg_user_id,
+        chat_id,
+        Some("inactive_user"),
+        Some("Inactive"),
+        "/start",
+    ))
+    .await?;
+    assert_eq!(User::query().count().await?, 1);
+    let identity = UserTelegramIdentity::find_or_fail(user.id).await?;
+    assert!(!identity.is_active);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn telegram_onboarding_aborts_when_delete_message_fails() -> laravel::Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let delete_calls = Arc::new(AtomicUsize::new(0));
+    let warning_sent = Arc::new(AtomicUsize::new(0));
+    let delete_calls_srv = Arc::clone(&delete_calls);
+    let warning_sent_srv = Arc::clone(&warning_sent);
+
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut raw = vec![0u8; 4096];
+            let n = socket.read(&mut raw).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&raw[..n]).to_string();
+
+            let (status, body) = if req.contains("/deleteMessage") {
+                delete_calls_srv.fetch_add(1, Ordering::SeqCst);
+                (
+                    "400 Bad Request",
+                    r#"{"ok":false,"description":"Bad Request: message can't be deleted"}"#,
+                )
+            } else {
+                if req.contains("Peringatan Keamanan") {
+                    warning_sent_srv.fetch_add(1, Ordering::SeqCst);
+                }
+                ("200 OK", r#"{"ok":true,"result":{"message_id":99}}"#)
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let app = app::testing::configure()
+        .with_env("TELEGRAM_BOT_TOKEN", "12345:TEST_TOKEN_FOR_DELETE_FAIL")
+        .with_env("TELEGRAM_API_BASE_URL", format!("http://{addr}"))
+        .create();
+
+    app.scope(async || {
+        let user = User::factory().create().await?;
+        UserTradingProfile::factory()
+            .for_(UserTradingProfile::user, &user)
+            .create()
+            .await?;
+        let tg_user_id = unique_tg_id();
+        let chat_id = tg_user_id + 170;
+        UserTelegramIdentity::factory()
+            .for_(UserTelegramIdentity::user, &user)
+            .state(move |identity, _| identity.telegram_user_id(tg_user_id).telegram_chat_id(chat_id))
+            .create()
+            .await?;
+
+        telegram_bot::handle_update(telegram_message_payload(
+            unique_update_id(),
+            tg_user_id,
+            chat_id,
+            Some("purge_fail"),
+            Some("PurgeFail"),
+            "🔑 Setup Exchange API",
+        ))
+        .await?;
+
+        telegram_bot::handle_update(telegram_message_payload(
+            unique_update_id(),
+            tg_user_id,
+            chat_id,
+            Some("purge_fail"),
+            Some("PurgeFail"),
+            "PLAIN_KEY_THAT_FAILED_DELETE_123456",
+        ))
+        .await?;
+
+        assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(warning_sent.load(Ordering::SeqCst), 1);
+        assert!(
+            redis::get(redis_ns::key(&format!("tg:state:{}", user.id)))
+                .await?
+                .is_none()
+        );
+        assert!(
+            redis::get(redis_ns::key(&format!("onboarding:key:{}", user.id)))
+                .await?
+                .is_none()
+        );
+        assert_eq!(
+            ExchangeAccount::query()
+                .filter(ExchangeAccount::user_id.eq(user.id))
+                .count()
+                .await?,
+            0
+        );
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    let _ = server.await;
+    Ok(())
+}
+
+#[laravel::test]
+async fn telegram_onboarding_preserves_existing_default_and_supports_testnet(app: Application) -> laravel::Result<()> {
+    let _ = &app;
+    let user = User::factory().create().await?;
+    UserTradingProfile::factory()
+        .for_(UserTradingProfile::user, &user)
+        .create()
+        .await?;
+    let existing = ExchangeAccount::factory()
+        .for_(ExchangeAccount::user, &user)
+        .default_account()
+        .create()
+        .await?;
+
+    let tg_user_id = unique_tg_id();
+    let chat_id = tg_user_id + 180;
+    UserTelegramIdentity::factory()
+        .for_(UserTelegramIdentity::user, &user)
+        .state(move |identity, _| identity.telegram_user_id(tg_user_id).telegram_chat_id(chat_id))
+        .create()
+        .await?;
+
+    telegram_bot::handle_update(telegram_message_payload(
+        unique_update_id(),
+        tg_user_id,
+        chat_id,
+        Some("testnet_user"),
+        Some("Testnet"),
+        "🔑 Setup Exchange API",
+    ))
+    .await?;
+
+    telegram_bot::handle_update(telegram_callback_payload(
+        unique_update_id(),
+        "cb-net-testnet",
+        tg_user_id,
+        chat_id,
+        "onboard:network:testnet",
+    ))
+    .await?;
+
+    telegram_bot::handle_update(telegram_message_payload(
+        unique_update_id(),
+        tg_user_id,
+        chat_id,
+        Some("testnet_user"),
+        Some("Testnet"),
+        "TESTNET_API_KEY_1234567890",
+    ))
+    .await?;
+
+    telegram_bot::handle_update(telegram_message_payload(
+        unique_update_id(),
+        tg_user_id,
+        chat_id,
+        Some("testnet_user"),
+        Some("Testnet"),
+        "TESTNET_API_SECRET_1234567890",
+    ))
+    .await?;
+
+    let accounts = ExchangeAccount::query()
+        .filter(ExchangeAccount::user_id.eq(user.id))
+        .order_by(ExchangeAccount::created_at.asc())
+        .get()
+        .await?;
+    assert_eq!(accounts.len(), 2);
+
+    let reloaded_existing = ExchangeAccount::find_or_fail(existing.id).await?;
+    assert!(
+        reloaded_existing.is_default,
+        "existing default account must remain default"
+    );
+
+    let added = accounts
+        .into_iter()
+        .find(|acc| acc.id != existing.id)
+        .expect("new telegram account");
+    assert!(added.is_testnet, "selected testnet flag must be stored");
+    assert!(!added.is_default, "new account must not override existing default");
+    assert_eq!(added.label, "Telegram (Binance Testnet)");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn telegram_risk_set_rejects_value_gte_daily_loss_limit(app: Application) -> laravel::Result<()> {
+    let _ = &app;
+    let user = User::factory().create().await?;
+    UserTradingProfile::factory()
+        .for_(UserTradingProfile::user, &user)
+        .create()
+        .await?;
+    let tg_user_id = unique_tg_id();
+    let chat_id = tg_user_id + 190;
+    UserTelegramIdentity::factory()
+        .for_(UserTelegramIdentity::user, &user)
+        .state(move |identity, _| identity.telegram_user_id(tg_user_id).telegram_chat_id(chat_id))
+        .create()
+        .await?;
+
+    // Default daily_loss_limit_pct is 5.00; risk:set:5 violates risk_per_trade_pct < daily_loss_limit_pct.
+    telegram_bot::handle_update(telegram_callback_payload(
+        unique_update_id(),
+        "cb-risk-5",
+        tg_user_id,
+        chat_id,
+        "risk:set:5",
+    ))
+    .await?;
+
+    let profile = UserTradingProfile::find_or_fail(user.id).await?;
+    assert_eq!(profile.risk_per_trade_pct, "2.00".parse::<laravel::numeric::Decimal>()?);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn signal_parse_without_exchange_account_skips_live_rest_fallback() -> laravel::Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let rest_hits = Arc::new(AtomicUsize::new(0));
+    let rest_hits_srv = Arc::clone(&rest_hits);
+
+    let server = tokio::spawn(async move {
+        if let Ok((_socket, _)) = listener.accept().await {
+            rest_hits_srv.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let app = app::testing::configure()
+        .with_env("EXCHANGE_CONNECTOR_DRIVER", "binance")
+        .with_env("BINANCE_FAPI_URL", format!("http://{addr}"))
+        .create();
+
+    app.scope(async || {
+        let user = User::factory().create().await?;
+        UserTradingProfile::factory()
+            .for_(UserTradingProfile::user, &user)
+            .create()
+            .await?;
+        let tg_user_id = unique_tg_id();
+        let chat_id = tg_user_id + 200;
+        UserTelegramIdentity::factory()
+            .for_(UserTelegramIdentity::user, &user)
+            .state(move |identity, _| identity.telegram_user_id(tg_user_id).telegram_chat_id(chat_id))
+            .create()
+            .await?;
+
+        telegram_bot::handle_update(telegram_message_payload(
+            unique_update_id(),
+            tg_user_id,
+            chat_id,
+            Some("no_cred_user"),
+            Some("NoCred"),
+            "BTCUSDT LONG\nEntry: 95000\nSL: 93000\nTP1: 97000\nLeverage: 10x",
+        ))
+        .await?;
+
+        let signals = Signal::query().filter(Signal::user_id.eq(user.id)).get().await?;
+        assert_eq!(signals.len(), 1);
+        assert_eq!(
+            signals[0].validation_status, "VALID",
+            "rejection_reason: {:?}",
+            signals[0].rejection_reason
+        );
+        assert!(signals[0].live_price_at_parse.is_none());
+        assert_eq!(rest_hits.load(Ordering::SeqCst), 0);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    server.abort();
+    Ok(())
+}

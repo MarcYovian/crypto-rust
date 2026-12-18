@@ -23,6 +23,22 @@ static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 struct SendMessageRequest<'a> {
     chat_id: i64,
     text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parse_mode: Option<&'a str>,
+}
+
+#[must_use]
+pub fn escape_html(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 fn bot_token() -> Option<String> {
@@ -57,8 +73,20 @@ pub async fn send_message(chat_id: i64, text: &str) -> laravel::Result<()> {
         return Ok(());
     };
 
-    if let Err(reason) = post_send_message(&api_base_url(), &bot_token, chat_id, text).await {
+    if let Err(reason) = post_send_message(&api_base_url(), &bot_token, chat_id, text, None).await {
         tracing::warn!(chat_id, reason = %reason, "Failed to send Telegram message");
+    }
+
+    Ok(())
+}
+
+pub async fn send_html_message(chat_id: i64, text: &str) -> laravel::Result<()> {
+    let Some(bot_token) = bot_token() else {
+        return Ok(());
+    };
+
+    if let Err(reason) = post_send_message(&api_base_url(), &bot_token, chat_id, text, Some("HTML")).await {
+        tracing::warn!(chat_id, reason = %reason, "Failed to send Telegram HTML message");
     }
 
     Ok(())
@@ -135,19 +163,32 @@ pub async fn answer_callback_query(callback_query_id: &str, text: Option<&str>) 
     Ok(())
 }
 
-/// Deletes a message as fast as possible. Returns elapsed milliseconds so
-/// callers can log the secret-purge latency.
-pub async fn delete_message(chat_id: i64, message_id: i64) -> u128 {
-    let started = std::time::Instant::now();
+/// Deletes a message as fast as possible. Returns elapsed milliseconds on
+/// confirmed deletion so callers can log the secret-purge latency and abort
+/// secret onboarding if Telegram could not delete the message.
+pub async fn delete_message(chat_id: i64, message_id: i64) -> Result<u128, String> {
     let Some(bot_token) = bot_token() else {
-        return 0;
+        return Ok(0);
     };
 
+    post_delete_message(&api_base_url(), &bot_token, chat_id, message_id).await
+}
+
+async fn post_delete_message(base_url: &str, bot_token: &str, chat_id: i64, message_id: i64) -> Result<u128, String> {
+    let started = std::time::Instant::now();
     let payload = json!({ "chat_id": chat_id, "message_id": message_id });
-    if let Err(reason) = call_method(&api_base_url(), &bot_token, "deleteMessage", payload).await {
-        tracing::warn!(chat_id, message_id, reason = %reason, "Failed to delete Telegram message");
+    match call_method(base_url, bot_token, "deleteMessage", payload).await {
+        Ok(Some(Value::Bool(true))) => Ok(started.elapsed().as_millis()),
+        Ok(other) => {
+            let reason = format!("Telegram deleteMessage did not confirm deletion (result: {other:?})");
+            tracing::warn!(chat_id, message_id, reason = %reason, "Failed to delete Telegram message");
+            Err(reason)
+        }
+        Err(reason) => {
+            tracing::warn!(chat_id, message_id, reason = %reason, "Failed to delete Telegram message");
+            Err(reason)
+        }
     }
-    started.elapsed().as_millis()
 }
 
 #[must_use]
@@ -178,11 +219,21 @@ pub fn reply_keyboard(rows: Vec<Vec<&str>>) -> Value {
     })
 }
 
-async fn post_send_message(base_url: &str, bot_token: &str, chat_id: i64, text: &str) -> Result<(), String> {
+async fn post_send_message(
+    base_url: &str,
+    bot_token: &str,
+    chat_id: i64,
+    text: &str,
+    parse_mode: Option<&str>,
+) -> Result<(), String> {
     let url = format!("{}/bot{bot_token}/sendMessage", base_url.trim_end_matches('/'));
     let response = HTTP_CLIENT
         .post(&url)
-        .json(&SendMessageRequest { chat_id, text })
+        .json(&SendMessageRequest {
+            chat_id,
+            text,
+            parse_mode,
+        })
         .send()
         .await
         .map_err(|err| sanitize_reqwest_error(err, bot_token))?;
@@ -220,6 +271,18 @@ async fn call_method(base_url: &str, bot_token: &str, method: &str, payload: Val
     }
 
     let body: Value = response.json().await.unwrap_or(Value::Null);
+    if body.get("ok").and_then(Value::as_bool) == Some(false) {
+        let desc = body
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error");
+        let snippet: String = redact_token(desc, bot_token)
+            .chars()
+            .take(MAX_ERROR_BODY_CHARS)
+            .collect();
+        return Err(format!("Telegram API {method} returned ok=false: {snippet}"));
+    }
+
     Ok(body.get("result").cloned())
 }
 
@@ -241,7 +304,14 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::{post_send_message, redact_token};
+    use super::{escape_html, post_delete_message, post_send_message, redact_token};
+
+    #[test]
+    fn escape_html_escapes_special_characters() {
+        assert_eq!(escape_html("Alice & <Bob>"), "Alice &amp; &lt;Bob&gt;");
+        assert_eq!(escape_html("<b>alert</b>"), "&lt;b&gt;alert&lt;/b&gt;");
+        assert_eq!(escape_html("plain text 123"), "plain text 123");
+    }
 
     #[test]
     fn redact_token_masks_bot_token() {
@@ -259,7 +329,7 @@ mod tests {
         let secret = "99999:SUPER_SECRET_BOT_TOKEN";
 
         let server = tokio::spawn(async move {
-            for idx in 0..2 {
+            for idx in 0..3 {
                 let (mut socket, _) = listener.accept().await.expect("accept");
                 let mut raw = Vec::new();
                 let mut chunk = [0u8; 1024];
@@ -299,6 +369,14 @@ mod tests {
                     let json: serde_json::Value = serde_json::from_slice(body).expect("json body");
                     assert_eq!(json["chat_id"], 424242);
                     assert_eq!(json["text"], "Halo CryptoRust!");
+                    assert!(json.get("parse_mode").is_none());
+
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+                    socket.write_all(resp.as_bytes()).await.expect("write");
+                } else if idx == 1 {
+                    let body = &raw[header_end..header_end + content_len];
+                    let json: serde_json::Value = serde_json::from_slice(body).expect("json body");
+                    assert_eq!(json["parse_mode"], "HTML");
 
                     let resp = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
                     socket.write_all(resp.as_bytes()).await.expect("write");
@@ -315,15 +393,65 @@ mod tests {
         });
 
         let base_url = format!("http://{addr}");
-        post_send_message(&base_url, secret, 424242, "Halo CryptoRust!")
+        post_send_message(&base_url, secret, 424242, "Halo CryptoRust!", None)
             .await
-            .expect("200 OK should succeed");
+            .expect("200 OK plain should succeed");
 
-        let err = post_send_message(&base_url, secret, 424242, "fail")
+        post_send_message(&base_url, secret, 424242, "<b>Halo</b>", Some("HTML"))
+            .await
+            .expect("200 OK HTML should succeed");
+
+        let err = post_send_message(&base_url, secret, 424242, "fail", None)
             .await
             .expect_err("400 should return Err");
         assert!(err.contains("HTTP 400"));
         assert!(!err.contains(secret), "error message must never contain bot token");
+
+        server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn post_delete_message_distinguishes_confirmed_deletion_from_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let secret = "88888:DELETE_TEST_TOKEN";
+
+        let server = tokio::spawn(async move {
+            let responses = [
+                ("200 OK", r#"{"ok":true,"result":true}"#),
+                ("200 OK", r#"{"ok":true,"result":false}"#),
+                (
+                    "400 Bad Request",
+                    r#"{"ok":false,"description":"Bad Request: message can't be deleted"}"#,
+                ),
+            ];
+            for (status, body) in responses {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await.expect("read");
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(resp.as_bytes()).await.expect("write");
+            }
+        });
+
+        let base_url = format!("http://{addr}");
+        post_delete_message(&base_url, secret, 424242, 10)
+            .await
+            .expect("result=true should succeed");
+
+        let false_err = post_delete_message(&base_url, secret, 424242, 11)
+            .await
+            .expect_err("result=false must fail");
+        assert!(false_err.contains("did not confirm deletion"));
+
+        let http_err = post_delete_message(&base_url, secret, 424242, 12)
+            .await
+            .expect_err("HTTP 400 must fail");
+        assert!(http_err.contains("HTTP 400"));
+        assert!(!http_err.contains(secret));
 
         server.await.expect("server task");
     }
