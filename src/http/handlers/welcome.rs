@@ -1,5 +1,5 @@
 use laravel::auth::Auth;
-use laravel::inertia::{self, props};
+use laravel::inertia;
 use laravel::prelude::*;
 
 use crate::http::handlers::dashboard;
@@ -10,5 +10,5 @@ pub async fn show(auth: Auth<User>) -> laravel::Result<Response> {
         return Ok(Redirect::route(dashboard::index, ()).into_response());
     }
 
-    Ok(inertia::render("Welcome", props! { laravelVersion => laravel::VERSION }).into_response())
+    Ok(inertia::render("Welcome", ()).into_response())
 }
