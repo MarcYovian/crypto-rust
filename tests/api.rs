@@ -49,10 +49,7 @@ async fn telegram_webhook_releases_inflight_replay_key_on_dispatch_error() -> la
 
     failing_app
         .scope(async || {
-            let _: i64 = redis::default_connection()?
-                .command("DEL")
-                .arg(&replay_key)
-                .await?;
+            let _: i64 = redis::default_connection()?.command("DEL").arg(&replay_key).await?;
 
             failing_app
                 .post("/api/v1/webhooks/telegram")
@@ -61,10 +58,7 @@ async fn telegram_webhook_releases_inflight_replay_key_on_dispatch_error() -> la
                 .await
                 .assert_status(500);
 
-            let ttl: i64 = redis::default_connection()?
-                .command("TTL")
-                .arg(&replay_key)
-                .await?;
+            let ttl: i64 = redis::default_connection()?.command("TTL").arg(&replay_key).await?;
             assert_eq!(ttl, -2, "in-flight replay key must be deleted after transient error");
 
             Ok::<_, laravel::Error>(())
@@ -86,10 +80,7 @@ async fn telegram_webhook_promotes_replay_key_ttl_on_success(app: Application) -
         }
     });
 
-    let _: i64 = redis::default_connection()?
-        .command("DEL")
-        .arg(&replay_key)
-        .await?;
+    let _: i64 = redis::default_connection()?.command("DEL").arg(&replay_key).await?;
 
     app.post("/api/v1/webhooks/telegram")
         .header("x-telegram-bot-api-secret-token", TEST_TELEGRAM_WEBHOOK_SECRET)
@@ -98,10 +89,7 @@ async fn telegram_webhook_promotes_replay_key_ttl_on_success(app: Application) -
         .assert_ok()
         .assert_json_path("data.status", "QUEUED");
 
-    let ttl: i64 = redis::default_connection()?
-        .command("TTL")
-        .arg(&replay_key)
-        .await?;
+    let ttl: i64 = redis::default_connection()?.command("TTL").arg(&replay_key).await?;
     assert!(
         ttl > 60,
         "successful webhook dispatch must promote replay TTL to 24h (got {ttl})"
@@ -115,10 +103,7 @@ async fn telegram_webhook_promotes_replay_key_ttl_on_success(app: Application) -
         .assert_ok()
         .assert_json_path("data.status", "DUPLICATE_IGNORED");
 
-    let _: i64 = redis::default_connection()?
-        .command("DEL")
-        .arg(&replay_key)
-        .await?;
+    let _: i64 = redis::default_connection()?.command("DEL").arg(&replay_key).await?;
 
     Ok(())
 }

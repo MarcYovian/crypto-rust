@@ -43,7 +43,10 @@ pub async fn stream_events(trace_id: TraceId, request: Request) -> laravel::Resu
         && !raw_id.is_null()
     {
         let Some(raw_str) = raw_id.as_str() else {
-            return Ok(invalid_account_id_response(trace_id.0, "exchange_account_id must be a UUID string."));
+            return Ok(invalid_account_id_response(
+                trace_id.0,
+                "exchange_account_id must be a UUID string.",
+            ));
         };
         match Uuid::from_str(raw_str.trim()) {
             Ok(id) => exchange_account_id = Some(id),
@@ -115,7 +118,11 @@ pub async fn stream_events(trace_id: TraceId, request: Request) -> laravel::Resu
 
 fn invalid_account_id_response(trace_id: String, msg: impl Into<String>) -> Response {
     let msg = msg.into();
-    let detail = ApiErrorDetail::new(Some("exchange_account_id"), Some("INVALID_EXCHANGE_ACCOUNT_ID"), msg.clone());
+    let detail = ApiErrorDetail::new(
+        Some("exchange_account_id"),
+        Some("INVALID_EXCHANGE_ACCOUNT_ID"),
+        msg.clone(),
+    );
     ApiResponse::error(
         StatusCode::UNPROCESSABLE_ENTITY,
         "INVALID_EXCHANGE_ACCOUNT_ID",

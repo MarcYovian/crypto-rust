@@ -55,6 +55,8 @@ pub struct Binance {
     pub testnet_ws_url: Option<String>,
     #[env("EXCHANGE_CONNECTOR_DRIVER")]
     pub connector_driver: Option<String>,
+    #[env("MAX_STREAMING_INSTRUMENTS")]
+    pub max_streaming_instruments: Option<i64>,
 }
 
 #[derive(Debug, Clone, Section)]

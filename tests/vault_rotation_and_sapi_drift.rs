@@ -8,15 +8,18 @@ use app::services::crypto_vault::{CryptoVault, EncryptedCredentials, SecretStrin
 use laravel::testing::prelude::*;
 
 async fn seed_binance_exchange() -> laravel::Result<i16> {
+    if let Some(exchange) = Exchange::first_where(Exchange::code.eq("BINANCE_FUTURES")).await? {
+        return Ok(exchange.id);
+    }
     if let Some(exchange) = Exchange::first_where(Exchange::code.eq("BINANCE")).await? {
         return Ok(exchange.id);
     }
 
     let exchange = Exchange::create()
-        .id(2_i16)
-        .code("BINANCE")
-        .name("Binance Futures")
-        .market_type("CRYPTO_PERP")
+        .id(1_i16)
+        .code("BINANCE_FUTURES")
+        .name("Binance USD-M Futures")
+        .market_type("PERPETUAL_FUTURES")
         .requires_passphrase(false)
         .is_active(true)
         .await?;
@@ -59,10 +62,10 @@ async fn vault_rotate_reencrypts_previous_key_rows_and_is_idempotent(_app: Appli
     let old_key = b"old-master-key-for-rotation-test-32b!".to_vec();
     let new_key = b"new-master-key-for-rotation-test-32b!".to_vec();
 
-    let old_vault = CryptoVault::new(old_key.clone(), 1_000).unwrap();
+    let old_vault = CryptoVault::new(old_key.clone(), 600_000).unwrap();
     let rotating_vault =
-        Arc::new(CryptoVault::with_previous_master_key(new_key.clone(), Some(old_key), 1_000).unwrap());
-    let new_only_vault = CryptoVault::new(new_key, 1_000).unwrap();
+        Arc::new(CryptoVault::with_previous_master_key(new_key.clone(), Some(old_key), 600_000).unwrap());
+    let new_only_vault = CryptoVault::new(new_key, 600_000).unwrap();
 
     let account = ExchangeAccount::factory()
         .for_(ExchangeAccount::user, &user)

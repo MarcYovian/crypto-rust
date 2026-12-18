@@ -1398,7 +1398,7 @@ async fn signal_parse_without_exchange_account_skips_live_rest_fallback() -> lar
             chat_id,
             Some("no_cred_user"),
             Some("NoCred"),
-            "BTCUSDT LONG\nEntry: 95000\nSL: 93000\nTP1: 97000\nLeverage: 10x",
+            "BTCUSDT LONG\nEntry: 95000\nSL: 93000\nTP1: 97000\nTP2: 99000\nTP3: 101000\nLeverage: 10x",
         ))
         .await?;
 

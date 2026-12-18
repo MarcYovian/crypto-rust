@@ -850,8 +850,8 @@ async fn stream_event_for_account_isolates_cross_tenant_exchange_order_id_collis
     app: Application,
 ) -> laravel::Result<()> {
     let _ = &app;
-    let tenant_a = setup_pending_trade("LIMIT", dec("1020"), "1000", "900", "1100", "1200", "1300").await?;
-    let tenant_b = setup_pending_trade("LIMIT", dec("1020"), "1000", "900", "1100", "1200", "1300").await?;
+    let tenant_a = setup_pending_trade("LIMIT", dec("1005"), "1000", "900", "1100", "1200", "1300").await?;
+    let tenant_b = setup_pending_trade("LIMIT", dec("1005"), "1000", "900", "1100", "1200", "1300").await?;
 
     let waiting_a = execution::approve_and_execute_trade(&tenant_a.user, tenant_a.trade.id, &tenant_a.registry).await?;
     assert_eq!(waiting_a.status, "WAITING_ENTRY");
@@ -916,12 +916,9 @@ async fn stream_event_for_account_isolates_cross_tenant_exchange_order_id_collis
     assert_eq!(reloaded_a.status, "WAITING_ENTRY");
 
     // Scoped to tenant A: MUST match and transition tenant A's trade to OPEN.
-    let own_tenant_result = lifecycle::handle_stream_event_for_account(
-        Some(tenant_a.account.id),
-        colliding_event,
-        &tenant_a.registry,
-    )
-    .await?;
+    let own_tenant_result =
+        lifecycle::handle_stream_event_for_account(Some(tenant_a.account.id), colliding_event, &tenant_a.registry)
+            .await?;
     assert_eq!(own_tenant_result.expect("tenant A match").status, "OPEN");
 
     Ok(())

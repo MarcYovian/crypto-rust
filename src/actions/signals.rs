@@ -469,9 +469,7 @@ async fn resolve_account_and_exchange(
 }
 
 async fn fetch_cached_mark_price_only(provider: ExchangeProvider, ticker: &str) -> Option<deviation::LiveMarkPrice> {
-    if laravel::context::Context::current().is_none() {
-        return None;
-    }
+    laravel::context::Context::current()?;
 
     let normalized_symbol = ticker.trim().to_ascii_uppercase();
     if normalized_symbol.is_empty() {

@@ -112,7 +112,7 @@ struct WizardState {
 }
 
 enum ProvisionOutcome {
-    Existing(User),
+    Existing,
     Rebound(User),
     Provisioned(User),
     InactiveIdentity,
@@ -341,7 +341,7 @@ async fn handle_start(from: &FromPayload, chat_id: i64, argument: Option<&str>) 
                     "Rebound existing Telegram-provisioned tenant"
                 );
             }
-            ProvisionOutcome::Existing(_) => {}
+            ProvisionOutcome::Existing => {}
             ProvisionOutcome::InactiveIdentity => {
                 reply(
                     chat_id,
@@ -411,7 +411,7 @@ async fn provision_tenant(from: &FromPayload, chat_id: i64) -> laravel::Result<P
                 return Ok(ProvisionOutcome::InactiveIdentity);
             }
             return match User::find(identity.user_id).await? {
-                Some(user) if user.is_active => Ok(ProvisionOutcome::Existing(user)),
+                Some(user) if user.is_active => Ok(ProvisionOutcome::Existing),
                 _ => Ok(ProvisionOutcome::InactiveIdentity),
             };
         }

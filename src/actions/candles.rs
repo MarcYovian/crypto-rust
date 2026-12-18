@@ -79,6 +79,15 @@ pub async fn load_bars(
 }
 
 pub fn max_streaming_instruments() -> i64 {
+    if laravel::context::Context::current().is_some()
+        && let Some(cap) = laravel::config()
+            .section::<crate::config::services::Binance>()
+            .max_streaming_instruments
+            .filter(|&cap| cap > 0)
+    {
+        return cap;
+    }
+
     std::env::var("MAX_STREAMING_INSTRUMENTS")
         .ok()
         .and_then(|v| v.trim().parse::<i64>().ok())

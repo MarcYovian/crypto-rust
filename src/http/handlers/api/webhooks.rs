@@ -70,7 +70,10 @@ async fn encrypt_and_dispatch_update(payload: &serde_json::Value) -> laravel::Re
 
 async fn promote_replay_key(replay_key: &str, update_id: i64) {
     let Ok(conn) = redis::default_connection() else {
-        tracing::warn!(update_id, "Failed opening Redis connection to promote webhook replay TTL");
+        tracing::warn!(
+            update_id,
+            "Failed opening Redis connection to promote webhook replay TTL"
+        );
         return;
     };
     let result: laravel::Result<i64> = conn
@@ -85,7 +88,10 @@ async fn promote_replay_key(replay_key: &str, update_id: i64) {
 
 async fn release_inflight_key(replay_key: &str, update_id: i64) {
     let Ok(conn) = redis::default_connection() else {
-        tracing::warn!(update_id, "Failed opening Redis connection to release in-flight webhook key");
+        tracing::warn!(
+            update_id,
+            "Failed opening Redis connection to release in-flight webhook key"
+        );
         return;
     };
     let result: laravel::Result<i64> = conn.command("DEL").arg(replay_key).await;

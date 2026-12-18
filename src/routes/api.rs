@@ -18,10 +18,12 @@ pub fn routes(route: &mut Router) {
             TelegramSecretMiddleware,
             Throttle::per_minute(60).bucket("telegram-webhook"),
         ));
-        route.post("/internal/stream-events", internal::stream_events).middleware((
-            InternalTokenMiddleware,
-            Throttle::per_minute(600).bucket("internal-stream-events"),
-        ));
+        route
+            .post("/internal/stream-events", internal::stream_events)
+            .middleware((
+                InternalTokenMiddleware,
+                Throttle::per_minute(600).bucket("internal-stream-events"),
+            ));
 
         route
             .middleware((
