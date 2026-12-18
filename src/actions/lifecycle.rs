@@ -815,7 +815,121 @@ pub async fn on_mark_price_tick(
     Ok(last_trade)
 }
 
+#[derive(Debug, db::FromRow)]
+struct MatchedOrderRef {
+    id: Uuid,
+    trade_id: Uuid,
+}
+
+async fn find_order_for_stream_event(
+    account_id: Option<Uuid>,
+    client_order_id: &str,
+    exchange_order_id: Option<u64>,
+    exchange_algo_id: Option<u64>,
+) -> laravel::Result<Option<MatchedOrderRef>> {
+    let client_oid = client_order_id.trim();
+
+    if let Some(acct_id) = account_id {
+        if !client_oid.is_empty()
+            && let Some(found) = db::query!(
+                "SELECT o.id, o.trade_id
+                 FROM orders o
+                 JOIN trades t ON t.id = o.trade_id
+                 WHERE t.exchange_account_id = {acct_id}
+                   AND o.client_order_id = {client_oid}
+                 LIMIT 1"
+            )
+            .select_one_as::<MatchedOrderRef>()
+            .await?
+        {
+            return Ok(Some(found));
+        }
+
+        if let Some(oid) = exchange_order_id {
+            let oid_str = oid.to_string();
+            if let Some(found) = db::query!(
+                "SELECT o.id, o.trade_id
+                 FROM orders o
+                 JOIN trades t ON t.id = o.trade_id
+                 WHERE t.exchange_account_id = {acct_id}
+                   AND o.exchange_order_id = {oid_str}
+                 LIMIT 1"
+            )
+            .select_one_as::<MatchedOrderRef>()
+            .await?
+            {
+                return Ok(Some(found));
+            }
+        }
+
+        if let Some(aid) = exchange_algo_id {
+            let aid_str = aid.to_string();
+            if let Some(found) = db::query!(
+                "SELECT o.id, o.trade_id
+                 FROM orders o
+                 JOIN trades t ON t.id = o.trade_id
+                 WHERE t.exchange_account_id = {acct_id}
+                   AND o.exchange_algo_id = {aid_str}
+                 LIMIT 1"
+            )
+            .select_one_as::<MatchedOrderRef>()
+            .await?
+            {
+                return Ok(Some(found));
+            }
+        }
+
+        return Ok(None);
+    }
+
+    if !client_oid.is_empty()
+        && let Some(found) = Order::query()
+            .filter(Order::client_order_id.eq(client_oid))
+            .first()
+            .await?
+    {
+        return Ok(Some(MatchedOrderRef {
+            id: found.id,
+            trade_id: found.trade_id,
+        }));
+    }
+
+    if let Some(oid) = exchange_order_id
+        && let Some(found) = Order::query()
+            .filter(Order::exchange_order_id.eq(oid.to_string()))
+            .first()
+            .await?
+    {
+        return Ok(Some(MatchedOrderRef {
+            id: found.id,
+            trade_id: found.trade_id,
+        }));
+    }
+
+    if let Some(aid) = exchange_algo_id
+        && let Some(found) = Order::query()
+            .filter(Order::exchange_algo_id.eq(aid.to_string()))
+            .first()
+            .await?
+    {
+        return Ok(Some(MatchedOrderRef {
+            id: found.id,
+            trade_id: found.trade_id,
+        }));
+    }
+
+    Ok(None)
+}
+
 pub async fn handle_stream_event(
+    event: NormalizedStreamEvent,
+    registry: &ConnectorRegistry,
+) -> Result<Option<Trade>, LifecycleError> {
+    handle_stream_event_for_account(None, event, registry).await
+}
+
+pub async fn handle_stream_event_for_account(
+    account_id: Option<Uuid>,
     event: NormalizedStreamEvent,
     registry: &ConnectorRegistry,
 ) -> Result<Option<Trade>, LifecycleError> {
@@ -829,30 +943,14 @@ pub async fn handle_stream_event(
             event_time_ms,
             ..
         } => {
-            let mut matched = Order::query()
-                .filter(Order::client_order_id.eq(&order.client_order_id))
-                .first()
-                .await?;
-
-            if matched.is_none()
-                && let Some(oid) = order.exchange_order_id
-            {
-                matched = Order::query()
-                    .filter(Order::exchange_order_id.eq(oid.to_string()))
-                    .first()
-                    .await?;
-            }
-
-            if matched.is_none()
-                && let Some(aid) = order.exchange_algo_id
-            {
-                matched = Order::query()
-                    .filter(Order::exchange_algo_id.eq(aid.to_string()))
-                    .first()
-                    .await?;
-            }
-
-            let Some(initial_order) = matched else {
+            let Some(initial_order) = find_order_for_stream_event(
+                account_id,
+                &order.client_order_id,
+                order.exchange_order_id,
+                order.exchange_algo_id,
+            )
+            .await?
+            else {
                 return Ok(None);
             };
 

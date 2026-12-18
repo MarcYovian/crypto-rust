@@ -1,7 +1,7 @@
 use laravel::foundation::ApplicationBuilder;
 use laravel::{Application, inertia, model};
 
-use crate::config::services::validate_runtime_config;
+use crate::config::services::{Proxy, parse_trusted_proxies, validate_runtime_config};
 use crate::exchange::ConnectorRegistry;
 use crate::http::middleware::{HandleInertiaRequests, SecurityHeadersMiddleware, TraceIdMiddleware};
 use crate::models::User;
@@ -29,14 +29,15 @@ pub fn configure() -> ApplicationBuilder {
                 .channels(routes::channels::routes)
                 .health("/up");
         })
-        .with_middleware(|middleware, _| {
-            middleware.trust_proxies([
-                "127.0.0.0/8",
-                "::1/128",
-                "10.0.0.0/8",
-                "172.16.0.0/12",
-                "192.168.0.0/16",
-            ]);
+        .with_middleware(|middleware, config| {
+            let proxies = parse_trusted_proxies(config.section::<Proxy>().trusted_proxies.as_deref());
+            if let Err(err) = middleware.try_trust_proxies(proxies.iter().map(String::as_str)) {
+                tracing::warn!(
+                    error = %err,
+                    "Invalid TRUSTED_PROXIES entry; falling back to loopback-only proxy trust"
+                );
+                middleware.trust_proxies(["127.0.0.0/8", "::1/128"]);
+            }
             middleware
                 .remove::<laravel::http::middleware::SecurityHeaders>()
                 .prepend(SecurityHeadersMiddleware)

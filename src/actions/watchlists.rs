@@ -10,6 +10,7 @@ use laravel::time::Timestamp;
 use laravel::validation::{Sometimes, invalid};
 use serde::Serialize;
 
+use crate::actions::candles;
 use crate::actions::instruments::InstrumentDto;
 use crate::models::{Instrument, User, Watchlist, WatchlistItem};
 use crate::services::binance_market_stream::TickerSnapshot;
@@ -164,12 +165,37 @@ pub async fn create_watchlist(user: &User, input: CreateWatchlistRequest) -> lar
 
     let watchlist_id = db::transaction(async move |_tx| {
         if !unique_ids.is_empty() {
-            update!(Instrument::query().filter(
-                Instrument::id.is_in(unique_ids.clone()) & Instrument::is_streaming.eq(false)
-            ) {
-                is_streaming: true,
-            })
-            .await?;
+            let cap = candles::max_streaming_instruments();
+            let active = candles::active_streaming_count().await?;
+            let remaining_slots = (cap - active).max(0) as usize;
+            if remaining_slots > 0 {
+                let non_streaming: Vec<IdRow> = db::query!(
+                    "SELECT id FROM instruments
+                     WHERE id IN ({...unique_ids}) AND is_streaming = FALSE
+                     ORDER BY id ASC"
+                )
+                .select_as::<IdRow>()
+                .await?;
+                let to_activate: Vec<i32> = non_streaming
+                    .into_iter()
+                    .take(remaining_slots)
+                    .map(|row| row.id)
+                    .collect();
+                if !to_activate.is_empty() {
+                    update!(Instrument::query().filter(
+                        Instrument::id.is_in(to_activate) & Instrument::is_streaming.eq(false)
+                    ) {
+                        is_streaming: true,
+                    })
+                    .await?;
+                }
+            } else {
+                tracing::warn!(
+                    active_streaming = active,
+                    cap,
+                    "Skipping watchlist is_streaming activation because active stream cap is reached"
+                );
+            }
         }
 
         let next_sort: i16 =
@@ -277,12 +303,23 @@ pub async fn add_item(watchlist: Watchlist, instrument_id: i32) -> laravel::Resu
     let watchlist_id = watchlist.id;
 
     db::transaction(async move |_tx| {
-        update!(Instrument::query().filter(
-            Instrument::id.eq(instrument_id) & Instrument::is_streaming.eq(false)
-        ) {
-            is_streaming: true,
-        })
-        .await?;
+        let cap = candles::max_streaming_instruments();
+        let active = candles::active_streaming_count().await?;
+        if active < cap {
+            update!(Instrument::query().filter(
+                Instrument::id.eq(instrument_id) & Instrument::is_streaming.eq(false)
+            ) {
+                is_streaming: true,
+            })
+            .await?;
+        } else {
+            tracing::warn!(
+                instrument_id,
+                active_streaming = active,
+                cap,
+                "Skipping watchlist item is_streaming activation because active stream cap is reached"
+            );
+        }
 
         let existing: Option<Uuid> = db::query!(
             "SELECT id FROM watchlist_items
