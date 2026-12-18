@@ -844,3 +844,85 @@ async fn step_mode_uses_daily_snapshot_and_rounds_up_to_multiple(app: Applicatio
 
     Ok(())
 }
+
+#[laravel::test]
+async fn stream_event_for_account_isolates_cross_tenant_exchange_order_id_collision(
+    app: Application,
+) -> laravel::Result<()> {
+    let _ = &app;
+    let tenant_a = setup_pending_trade("LIMIT", dec("1020"), "1000", "900", "1100", "1200", "1300").await?;
+    let tenant_b = setup_pending_trade("LIMIT", dec("1020"), "1000", "900", "1100", "1200", "1300").await?;
+
+    let waiting_a = execution::approve_and_execute_trade(&tenant_a.user, tenant_a.trade.id, &tenant_a.registry).await?;
+    assert_eq!(waiting_a.status, "WAITING_ENTRY");
+
+    let entry_order_a = Order::query()
+        .filter(Order::trade_id.eq(waiting_a.id) & Order::purpose.eq("ENTRY"))
+        .first()
+        .await?
+        .expect("tenant A ENTRY order");
+    let colliding_oid = entry_order_a
+        .exchange_order_id
+        .as_deref()
+        .and_then(|s| s.parse::<u64>().ok())
+        .expect("numeric exchange_order_id");
+
+    // Simulate an untracked manual order from tenant B whose exchange_order_id collides
+    // with tenant A's order and has an empty client_order_id.
+    let colliding_event = NormalizedStreamEvent::OrderUpdate {
+        category: OrderCategory::Regular,
+        order: UnifiedOrder {
+            exchange_order_id: Some(colliding_oid),
+            exchange_algo_id: None,
+            client_order_id: String::new(),
+            symbol: tenant_a.instrument.ticker.clone(),
+            category: OrderCategory::Regular,
+            order_type: OrderType::Limit,
+            side: OrderSide::Buy,
+            position_side: PositionSide::Both,
+            status: OrderStatus::Filled,
+            time_in_force: None,
+            price: Some(dec("1000")),
+            trigger_price: None,
+            activate_price: None,
+            callback_rate: None,
+            working_type: None,
+            quantity: Some(dec("0.4")),
+            executed_quantity: dec("0.4"),
+            avg_price: Some(dec("1000")),
+            reduce_only: false,
+            close_position: false,
+            price_protect: false,
+            update_time_ms: Some(1_767_300_010_000),
+            raw_payload: serde_json::json!({ "mock": true }),
+        },
+        realized_pnl: Some(Decimal::ZERO),
+        commission: Some(dec("0.24")),
+        commission_asset: Some("USDT".to_owned()),
+        trade_id: Some("cross-tenant-collision".to_owned()),
+        event_time_ms: 1_767_300_010_000,
+    };
+
+    // Scoped to tenant B: MUST NOT match or mutate tenant A's trade.
+    let wrong_tenant_result = lifecycle::handle_stream_event_for_account(
+        Some(tenant_b.account.id),
+        colliding_event.clone(),
+        &tenant_b.registry,
+    )
+    .await?;
+    assert!(wrong_tenant_result.is_none());
+
+    let reloaded_a = Trade::find_or_fail(waiting_a.id).await?;
+    assert_eq!(reloaded_a.status, "WAITING_ENTRY");
+
+    // Scoped to tenant A: MUST match and transition tenant A's trade to OPEN.
+    let own_tenant_result = lifecycle::handle_stream_event_for_account(
+        Some(tenant_a.account.id),
+        colliding_event,
+        &tenant_a.registry,
+    )
+    .await?;
+    assert_eq!(own_tenant_result.expect("tenant A match").status, "OPEN");
+
+    Ok(())
+}

@@ -24,8 +24,15 @@ const HYDRATION_LOCK_WAIT_INTERVAL: Duration = Duration::from_millis(200);
 const FAST_PATH_CACHE_TTL_SECS: u64 = 15;
 const HYDRATED_MARKER_TTL_SECS: u64 = 10;
 const MAX_1M_HYDRATION_REQUESTS: usize = 3;
+const DEFAULT_MAX_STREAMING_INSTRUMENTS: i64 = 100;
+const STREAM_VIEWED_TTL_SECS: u64 = 3_600;
 const MIN_DB_EPOCH_SECS: i64 = -62_135_596_800;
 const MAX_DB_EPOCH_SECS: i64 = 253_402_300_799;
+
+#[derive(Debug, db::FromRow)]
+struct InstrumentIdRow {
+    id: i32,
+}
 
 #[derive(Debug, db::FromRow)]
 struct CandleRow {
@@ -46,8 +53,9 @@ pub async fn load_bars(
     let now_secs = laravel::now().timestamp().as_second();
     let current_bucket_time = tf.bucket_start(now_secs);
 
+    touch_stream_viewed(instrument.id).await;
     if !instrument.is_streaming {
-        activate_instrument_streaming(instrument.id).await?;
+        let _ = activate_instrument_streaming(instrument.id).await?;
     }
 
     let mut bars = query_db_bars(instrument.id, tf, to, limit, now_secs).await?;
@@ -70,19 +78,105 @@ pub async fn load_bars(
     Ok(bars)
 }
 
-async fn activate_instrument_streaming(instrument_id: i32) -> laravel::Result<()> {
-    update!(Instrument::query().filter(
+pub fn max_streaming_instruments() -> i64 {
+    std::env::var("MAX_STREAMING_INSTRUMENTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|&cap| cap > 0)
+        .unwrap_or(DEFAULT_MAX_STREAMING_INSTRUMENTS)
+}
+
+pub async fn active_streaming_count() -> laravel::Result<i64> {
+    let count = Instrument::query()
+        .filter(Instrument::is_active.eq(true) & Instrument::is_streaming.eq(true))
+        .count()
+        .await?;
+    Ok(count as i64)
+}
+
+pub async fn activate_instrument_streaming(instrument_id: i32) -> laravel::Result<bool> {
+    let cap = max_streaming_instruments();
+    let active = active_streaming_count().await?;
+    if active >= cap {
+        tracing::warn!(
+            instrument_id,
+            active_streaming = active,
+            cap,
+            "Skipping is_streaming activation because active stream cap is reached"
+        );
+        return Ok(false);
+    }
+
+    let updated = update!(Instrument::query().filter(
         Instrument::id.eq(instrument_id) & Instrument::is_streaming.eq(false)
     ) {
         is_streaming: true,
     })
     .await?;
 
-    if let Err(err) = notify_stream_subscribe(instrument_id).await {
+    if updated > 0
+        && let Err(err) = notify_stream_subscribe(instrument_id).await
+    {
         tracing::warn!(instrument_id, error = %err, "Failed publishing market stream subscribe notification");
     }
 
-    Ok(())
+    Ok(updated > 0)
+}
+
+/// Disables `is_streaming` on instruments with no active trades, no active
+/// price alerts, no watchlist references, and no recent chart view marker.
+pub async fn prune_idle_streaming_instruments() -> laravel::Result<u64> {
+    let candidates: Vec<InstrumentIdRow> = db::query!(
+        "SELECT i.id
+         FROM instruments i
+         WHERE i.is_streaming = TRUE
+           AND NOT EXISTS (
+               SELECT 1 FROM trades t
+               WHERE t.instrument_id = i.id
+                 AND t.status IN ('PENDING_APPROVAL', 'EXECUTING', 'WAITING_ENTRY', 'OPEN', 'PARTIALLY_CLOSED')
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM price_alerts pa
+               WHERE pa.instrument_id = i.id
+                 AND pa.is_active = TRUE
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM watchlist_items wi
+               WHERE wi.instrument_id = i.id
+           )"
+    )
+    .select_as::<InstrumentIdRow>()
+    .await?;
+
+    let mut idle_ids = Vec::with_capacity(candidates.len());
+    for row in candidates {
+        let viewed_key = stream_viewed_key(row.id);
+        if !redis_lock::key_exists(&viewed_key).await {
+            idle_ids.push(row.id);
+        }
+    }
+
+    if idle_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let pruned = update!(Instrument::query().filter(
+        Instrument::id.is_in(idle_ids) & Instrument::is_streaming.eq(true)
+    ) {
+        is_streaming: false,
+    })
+    .await?;
+
+    Ok(pruned)
+}
+
+fn stream_viewed_key(instrument_id: i32) -> String {
+    redis_ns::key(&format!("stream:viewed:{instrument_id}"))
+}
+
+async fn touch_stream_viewed(instrument_id: i32) {
+    let key = stream_viewed_key(instrument_id);
+    redis_lock::set_flag(&key, STREAM_VIEWED_TTL_SECS).await;
 }
 
 async fn query_db_bars(
