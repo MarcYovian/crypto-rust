@@ -190,8 +190,16 @@ pub async fn parse_and_persist_signal(
 
     let instrument = Instrument::find_or_fail(inst_id).await?;
     let is_testnet = account.as_ref().is_some_and(|acc| acc.is_testnet);
-    let (live_price_at_parse, price_deviation_pct, proposed_order_type) =
-        evaluate_live_deviation(&exchange.code, is_testnet, &instrument.ticker, &parsed, registry).await;
+    let allow_rest_fallback = account.is_some();
+    let (live_price_at_parse, price_deviation_pct, proposed_order_type) = evaluate_live_deviation(
+        &exchange.code,
+        is_testnet,
+        &instrument.ticker,
+        &parsed,
+        registry,
+        allow_rest_fallback,
+    )
+    .await;
 
     let raw_symbol = truncate_chars(&parsed.raw_symbol, 32);
     let entry_min_db = parsed
@@ -460,12 +468,55 @@ async fn resolve_account_and_exchange(
     }
 }
 
+async fn fetch_cached_mark_price_only(provider: ExchangeProvider, ticker: &str) -> Option<deviation::LiveMarkPrice> {
+    if laravel::context::Context::current().is_none() {
+        return None;
+    }
+
+    let normalized_symbol = ticker.trim().to_ascii_uppercase();
+    if normalized_symbol.is_empty() {
+        return None;
+    }
+
+    let now_ms = deviation::current_epoch_ms();
+    let cache_key = deviation::ticker_cache_key(provider, &normalized_symbol);
+    match laravel::redis::get(&cache_key).await {
+        Ok(Some(raw)) => {
+            if let Some(live) = deviation::parse_cached_ticker_if_fresh(&raw, provider, &normalized_symbol, now_ms) {
+                return Some(live);
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(key = %cache_key, error = %err, "Failed reading ticker cache from Redis");
+        }
+    }
+
+    if provider == ExchangeProvider::BinanceFutures {
+        let snapshot_key = deviation::binance_ticker_snapshot_key(&normalized_symbol);
+        match laravel::redis::get(&snapshot_key).await {
+            Ok(Some(raw)) => {
+                if let Some(live) = deviation::parse_binance_snapshot_if_fresh(&raw, &normalized_symbol, now_ms) {
+                    return Some(live);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(key = %snapshot_key, error = %err, "Failed reading Binance ticker snapshot from Redis");
+            }
+        }
+    }
+
+    None
+}
+
 async fn evaluate_live_deviation(
     exchange_code: &str,
     is_testnet: bool,
     ticker: &str,
     parsed: &ParsedSignal,
     registry: &ConnectorRegistry,
+    allow_rest_fallback: bool,
 ) -> (Option<LaravelDecimal>, Option<LaravelDecimal>, String) {
     let provider = match ExchangeProvider::from_str(exchange_code) {
         Ok(p) => p,
@@ -475,44 +526,51 @@ async fn evaluate_live_deviation(
         }
     };
 
-    let connector = match registry.build_public(provider, is_testnet) {
-        Ok(c) => c,
-        Err(err) => {
-            tracing::warn!(provider = %provider, error = %err, "Failed building public connector for deviation check");
-            return (None, None, "LIMIT".to_owned());
+    let live = if allow_rest_fallback {
+        let connector = match registry.build_public(provider, is_testnet) {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::warn!(provider = %provider, error = %err, "Failed building public connector for deviation check");
+                return (None, None, "LIMIT".to_owned());
+            }
+        };
+
+        match deviation::fetch_live_mark_price(provider, ticker, connector.as_ref()).await {
+            Ok(live) => live,
+            Err(err) => {
+                match err {
+                    deviation::DeviationError::Exchange(ExchangeError::SymbolNotFound(_)) => {
+                        tracing::warn!(symbol = %ticker, provider = %provider, "Mark price symbol not found during parse");
+                    }
+                    _ => {
+                        tracing::warn!(symbol = %ticker, provider = %provider, error = %err, "Live mark price lookup failed during parse");
+                    }
+                }
+                return (None, None, "LIMIT".to_owned());
+            }
+        }
+    } else {
+        match fetch_cached_mark_price_only(provider, ticker).await {
+            Some(live) => live,
+            None => return (None, None, "LIMIT".to_owned()),
         }
     };
 
-    match deviation::fetch_live_mark_price(provider, ticker, connector.as_ref()).await {
-        Ok(live) => {
-            match deviation::evaluate_deviation(
-                parsed.side,
-                parsed.entry_target,
-                parsed.entry_min,
-                parsed.entry_max,
-                live.mark_price,
-            ) {
-                Ok(eval) => {
-                    let live_db = execution::to_laravel_decimal(eval.live_price).ok();
-                    let clamped_dev = eval.adverse_deviation_pct.clamp(MIN_DEVIATION_PCT, MAX_DEVIATION_PCT);
-                    let dev_db = execution::to_laravel_decimal_dp(clamped_dev, 4).ok();
-                    (live_db, dev_db, eval.recommended_order_type.as_str().to_owned())
-                }
-                Err(err) => {
-                    tracing::warn!(symbol = %ticker, error = %err, "Deviation evaluation failed");
-                    (None, None, "LIMIT".to_owned())
-                }
-            }
+    match deviation::evaluate_deviation(
+        parsed.side,
+        parsed.entry_target,
+        parsed.entry_min,
+        parsed.entry_max,
+        live.mark_price,
+    ) {
+        Ok(eval) => {
+            let live_db = execution::to_laravel_decimal(eval.live_price).ok();
+            let clamped_dev = eval.adverse_deviation_pct.clamp(MIN_DEVIATION_PCT, MAX_DEVIATION_PCT);
+            let dev_db = execution::to_laravel_decimal_dp(clamped_dev, 4).ok();
+            (live_db, dev_db, eval.recommended_order_type.as_str().to_owned())
         }
         Err(err) => {
-            match err {
-                deviation::DeviationError::Exchange(ExchangeError::SymbolNotFound(_)) => {
-                    tracing::warn!(symbol = %ticker, provider = %provider, "Mark price symbol not found during parse");
-                }
-                _ => {
-                    tracing::warn!(symbol = %ticker, provider = %provider, error = %err, "Live mark price lookup failed during parse");
-                }
-            }
+            tracing::warn!(symbol = %ticker, error = %err, "Deviation evaluation failed");
             (None, None, "LIMIT".to_owned())
         }
     }
