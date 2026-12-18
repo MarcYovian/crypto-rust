@@ -35,17 +35,27 @@ pub fn routes(route: &mut Router) {
         route
             .put("/profile/password", profile::update_password)
             .middleware(Throttle::per_minute(5).bucket("profile-password"));
-        route.post("/profile/telegram/link-token", profile::create_telegram_link_token);
+        route
+            .post("/profile/telegram/link-token", profile::create_telegram_link_token)
+            .middleware(Throttle::per_minute(10).bucket("web-telegram-link-token"));
         route.delete("/profile/telegram", profile::unlink_telegram);
         route.post("/logout", auth::logout);
         route.get("/chart", chart::index);
         route.get("/signals", signals::index);
-        route.post("/signals", signals::store);
+        route
+            .post("/signals", signals::store)
+            .middleware(Throttle::per_minute(20).bucket("web-signals"));
         route.get("/trades", trades::index);
         route.get("/trades/{id}", trades::show);
-        route.post("/trades/{id}/approve", trades::approve);
-        route.post("/trades/{id}/reject", trades::reject);
-        route.post("/trades/{id}/emergency-close", trades::emergency_close);
+        route
+            .post("/trades/{id}/approve", trades::approve)
+            .middleware(Throttle::per_minute(15).bucket("web-trades-approve"));
+        route
+            .post("/trades/{id}/reject", trades::reject)
+            .middleware(Throttle::per_minute(20).bucket("web-trades-reject"));
+        route
+            .post("/trades/{id}/emergency-close", trades::emergency_close)
+            .middleware(Throttle::per_minute(15).bucket("web-trades-emergency-close"));
         route.get("/market-data", market_data::index);
         route.get("/ws", ws::connect);
     });

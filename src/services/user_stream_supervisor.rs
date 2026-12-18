@@ -187,7 +187,9 @@ async fn run_account_stream(account_id: Uuid, shutdown: Shutdown, registry: Conn
                             break;
                         }
                         Some(Ok(event)) => {
-                            if let Err(err) = lifecycle::handle_stream_event(event, &registry).await {
+                            if let Err(err) =
+                                lifecycle::handle_stream_event_for_account(Some(account_id), event, &registry).await
+                            {
                                 tracing::warn!(exchange_account_id = %account_id, error = %err, "User stream event handling failed");
                             }
                         }

@@ -284,7 +284,7 @@ pub async fn poll_waiting_entries(registry: &ConnectorRegistry) -> laravel::Resu
             event_time_ms,
         };
 
-        match lifecycle::handle_stream_event(event, registry).await {
+        match lifecycle::handle_stream_event_for_account(Some(row.exchange_account_id), event, registry).await {
             Ok(_) => checked += 1,
             Err(err) if is_benign_lifecycle_error(&err) => {}
             Err(err) => {
