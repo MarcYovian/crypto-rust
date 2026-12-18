@@ -143,6 +143,7 @@ pub enum VaultError {
 
 pub struct CryptoVault {
     master_key: Zeroizing<Vec<u8>>,
+    previous_master_key: Option<Zeroizing<Vec<u8>>>,
     pbkdf2_iterations: u32,
 }
 
@@ -150,6 +151,10 @@ impl fmt::Debug for CryptoVault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CryptoVault")
             .field("master_key", &"[REDACTED]")
+            .field(
+                "previous_master_key",
+                &self.previous_master_key.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("pbkdf2_iterations", &self.pbkdf2_iterations)
             .finish()
     }
@@ -158,19 +163,29 @@ impl fmt::Debug for CryptoVault {
 impl CryptoVault {
     pub fn from_env() -> Result<Self, VaultError> {
         let master_key = resolve_master_key()?;
+        let previous_master_key = resolve_previous_master_key()?;
         let pbkdf2_iterations = resolve_pbkdf2_iterations()?;
-        Self::new(master_key, pbkdf2_iterations)
+        Self::with_previous_master_key(master_key, previous_master_key, pbkdf2_iterations)
     }
 
     pub fn new(master_key: Vec<u8>, pbkdf2_iterations: u32) -> Result<Self, VaultError> {
-        if master_key.is_empty() {
-            return Err(VaultError::MissingMasterKey);
-        }
-        if master_key.len() < 32 {
-            return Err(VaultError::InvalidMasterKey(
-                "Master key must be at least 32 bytes".to_owned(),
-            ));
-        }
+        Self::with_previous_master_key(master_key, None, pbkdf2_iterations)
+    }
+
+    pub fn with_previous_master_key(
+        master_key: Vec<u8>,
+        previous_master_key: Option<Vec<u8>>,
+        pbkdf2_iterations: u32,
+    ) -> Result<Self, VaultError> {
+        validate_key_bytes(&master_key, "Master key")?;
+        let previous_master_key = match previous_master_key {
+            Some(prev) => {
+                validate_key_bytes(&prev, "Previous master key")?;
+                Some(Zeroizing::new(prev))
+            }
+            None => None,
+        };
+
         #[cfg(not(test))]
         if pbkdf2_iterations < DEFAULT_PBKDF2_ITERATIONS {
             return Err(VaultError::InvalidIterations);
@@ -182,8 +197,23 @@ impl CryptoVault {
 
         Ok(Self {
             master_key: Zeroizing::new(master_key),
+            previous_master_key,
             pbkdf2_iterations,
         })
+    }
+
+    pub fn validate_raw_key(raw: &str) -> Result<(), VaultError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(VaultError::MissingMasterKey);
+        }
+        let decoded = decode_master_key(trimmed)?;
+        validate_key_bytes(&decoded, "Master key")
+    }
+
+    #[must_use]
+    pub fn has_previous_master_key(&self) -> bool {
+        self.previous_master_key.is_some()
     }
 
     pub fn encrypt_credentials(
@@ -280,22 +310,20 @@ impl CryptoVault {
         let salt = decode_fixed::<SALT_LEN>(salt_b64, "salt")?;
         let iv = decode_fixed::<IV_LEN>(iv_b64, "iv")?;
         let tag_bytes = decode_fixed::<AUTH_TAG_LEN>(tag_b64, "auth_tag")?;
-        let mut buffer = Zeroizing::new(
-            BASE64
-                .decode(ct_b64)
-                .map_err(|err| VaultError::MalformedPayload(format!("ciphertext base64: {err}")))?,
-        );
+        let ciphertext = BASE64
+            .decode(ct_b64)
+            .map_err(|err| VaultError::MalformedPayload(format!("ciphertext base64: {err}")))?;
 
-        let key = derive_system_key(&self.master_key, &salt)?;
-        let cipher = Aes256Gcm::new_from_slice(&*key).map_err(|_| VaultError::DecryptionFailed)?;
-        let nonce = Nonce::from(iv);
-        let tag = Tag::from(tag_bytes);
-
-        cipher
-            .decrypt_in_place_detached(&nonce, SYSTEM_JSON_AAD, &mut buffer, &tag)
-            .map_err(|_| VaultError::DecryptionFailed)?;
-
-        serde_json::from_slice(&buffer).map_err(|err| VaultError::MalformedPayload(format!("json: {err}")))
+        match decrypt_system_json_with_key(&self.master_key, &salt, iv, tag_bytes, &ciphertext) {
+            Ok(value) => Ok(value),
+            Err(VaultError::DecryptionFailed) => {
+                let Some(prev_key) = self.previous_master_key.as_deref() else {
+                    return Err(VaultError::DecryptionFailed);
+                };
+                decrypt_system_json_with_key(prev_key, &salt, iv, tag_bytes, &ciphertext)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub fn encrypt_for_user(
@@ -368,12 +396,42 @@ impl CryptoVault {
         user_id: u64,
         encrypted: &EncryptedCredentials,
     ) -> Result<DecryptedCredentials, VaultError> {
+        let (decrypted, _) = self.decrypt_for_user_with_key_source(user_id, encrypted)?;
+        Ok(decrypted)
+    }
+
+    /// Decrypts user credentials using the primary key, falling back to `VAULT_PREVIOUS_MASTER_KEY`
+    /// if configured. Returns `(credentials, used_previous_key)`.
+    pub fn decrypt_for_user_with_key_source(
+        &self,
+        user_id: u64,
+        encrypted: &EncryptedCredentials,
+    ) -> Result<(DecryptedCredentials, bool), VaultError> {
+        match self.decrypt_for_user_with_key(&self.master_key, user_id, encrypted) {
+            Ok(creds) => Ok((creds, false)),
+            Err(VaultError::DecryptionFailed) => {
+                let Some(prev_key) = self.previous_master_key.as_deref() else {
+                    return Err(VaultError::DecryptionFailed);
+                };
+                let creds = self.decrypt_for_user_with_key(prev_key, user_id, encrypted)?;
+                Ok((creds, true))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn decrypt_for_user_with_key(
+        &self,
+        key_material: &[u8],
+        user_id: u64,
+        encrypted: &EncryptedCredentials,
+    ) -> Result<DecryptedCredentials, VaultError> {
         if encrypted.encryption_version != ENCRYPTION_VERSION_V2 {
             return Err(VaultError::UnsupportedVersion(encrypted.encryption_version));
         }
 
         let salt = decode_fixed::<SALT_LEN>(&encrypted.key_salt, "key_salt")?;
-        let derived_master = self.derive_master_key(&salt);
+        let derived_master = self.derive_key_from(key_material, &salt);
         let aad = format!("user:{user_id}");
 
         let api_key = decrypt_field(
@@ -426,8 +484,12 @@ impl CryptoVault {
     }
 
     fn derive_master_key(&self, salt: &[u8; SALT_LEN]) -> Zeroizing<[u8; DERIVED_KEY_LEN]> {
+        self.derive_key_from(&self.master_key, salt)
+    }
+
+    fn derive_key_from(&self, key_material: &[u8], salt: &[u8; SALT_LEN]) -> Zeroizing<[u8; DERIVED_KEY_LEN]> {
         let mut derived = Zeroizing::new([0u8; DERIVED_KEY_LEN]);
-        pbkdf2_hmac::<Sha256>(&self.master_key, salt, self.pbkdf2_iterations, &mut *derived);
+        pbkdf2_hmac::<Sha256>(key_material, salt, self.pbkdf2_iterations, &mut *derived);
         derived
     }
 }
@@ -487,6 +549,60 @@ fn resolve_master_key() -> Result<Vec<u8>, VaultError> {
     }
 
     Err(VaultError::MissingMasterKey)
+}
+
+fn resolve_previous_master_key() -> Result<Option<Vec<u8>>, VaultError> {
+    if laravel::context::Context::current().is_some() {
+        let config = laravel::config();
+        let vault = config.section::<VaultConfig>();
+        if let Some(raw) = vault
+            .previous_master_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return decode_master_key(raw).map(Some);
+        }
+        return Ok(None);
+    }
+
+    if let Some(raw) = non_empty_env("VAULT_PREVIOUS_MASTER_KEY") {
+        return decode_master_key(&raw).map(Some);
+    }
+
+    Ok(None)
+}
+
+fn validate_key_bytes(key: &[u8], label: &str) -> Result<(), VaultError> {
+    if key.is_empty() {
+        return Err(VaultError::MissingMasterKey);
+    }
+    if key.len() < 32 {
+        return Err(VaultError::InvalidMasterKey(format!(
+            "{label} must be at least 32 bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn decrypt_system_json_with_key(
+    master_key: &[u8],
+    salt: &[u8; SALT_LEN],
+    iv: [u8; IV_LEN],
+    tag_bytes: [u8; AUTH_TAG_LEN],
+    ciphertext: &[u8],
+) -> Result<serde_json::Value, VaultError> {
+    let mut buffer = Zeroizing::new(ciphertext.to_vec());
+    let key = derive_system_key(master_key, salt)?;
+    let cipher = Aes256Gcm::new_from_slice(&*key).map_err(|_| VaultError::DecryptionFailed)?;
+    let nonce = Nonce::from(iv);
+    let tag = Tag::from(tag_bytes);
+
+    cipher
+        .decrypt_in_place_detached(&nonce, SYSTEM_JSON_AAD, &mut buffer, &tag)
+        .map_err(|_| VaultError::DecryptionFailed)?;
+
+    serde_json::from_slice(&buffer).map_err(|err| VaultError::MalformedPayload(format!("json: {err}")))
 }
 
 fn resolve_pbkdf2_iterations() -> Result<u32, VaultError> {
@@ -826,6 +942,74 @@ mod tests {
         assert!(matches!(
             other_vault.decrypt_system_json(&sealed),
             Err(VaultError::DecryptionFailed)
+        ));
+    }
+
+    #[test]
+    fn previous_master_key_fallback_decrypts_user_and_system_payloads() {
+        let old_key = b"old-master-key-at-least-32-bytes-long!".to_vec();
+        let new_key = b"new-master-key-at-least-32-bytes-long!".to_vec();
+
+        let old_vault = CryptoVault::new(old_key.clone(), 1_000).unwrap();
+        let rotating_vault = CryptoVault::with_previous_master_key(new_key.clone(), Some(old_key), 1_000).unwrap();
+        assert!(rotating_vault.has_previous_master_key());
+
+        let api_key = SecretString::new("xK9pValidBinanceApiKey1234568mQz");
+        let api_secret = SecretString::new("secret-value-for-signing-orders-999");
+
+        let encrypted_with_old = old_vault.encrypt_for_user(55, &api_key, &api_secret, None).unwrap();
+        let (decrypted, used_prev) = rotating_vault
+            .decrypt_for_user_with_key_source(55, &encrypted_with_old)
+            .expect("fallback decryption should succeed");
+        assert!(used_prev);
+        assert_eq!(decrypted.api_key.expose_secret(), api_key.expose_secret());
+        assert_eq!(decrypted.api_secret.expose_secret(), api_secret.expose_secret());
+
+        let reencrypted_with_new = rotating_vault
+            .encrypt_for_user(55, &decrypted.api_key, &decrypted.api_secret, None)
+            .unwrap();
+        let (_, used_prev_after) = rotating_vault
+            .decrypt_for_user_with_key_source(55, &reencrypted_with_new)
+            .expect("primary decryption should succeed");
+        assert!(!used_prev_after);
+
+        let sealed_old = old_vault
+            .encrypt_system_json(&serde_json::json!({ "ok": true }))
+            .unwrap();
+        assert_eq!(
+            rotating_vault.decrypt_system_json(&sealed_old).unwrap(),
+            serde_json::json!({ "ok": true })
+        );
+
+        let new_only = CryptoVault::new(new_key, 1_000).unwrap();
+        assert!(matches!(
+            new_only.decrypt_for_user(55, &encrypted_with_old),
+            Err(VaultError::DecryptionFailed)
+        ));
+        assert!(new_only.decrypt_for_user(55, &reencrypted_with_new).is_ok());
+    }
+
+    #[test]
+    fn validate_raw_key_accepts_hex_and_base64_and_rejects_short_keys() {
+        let hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(CryptoVault::validate_raw_key(hex64).is_ok());
+
+        let b64_32 = format!("base64:{}", BASE64.encode([9u8; 32]));
+        assert!(CryptoVault::validate_raw_key(&b64_32).is_ok());
+
+        let b64_16 = format!("base64:{}", BASE64.encode([9u8; 16]));
+        assert!(matches!(
+            CryptoVault::validate_raw_key(&b64_16),
+            Err(VaultError::InvalidMasterKey(_))
+        ));
+
+        assert!(matches!(
+            CryptoVault::validate_raw_key("too-short"),
+            Err(VaultError::InvalidMasterKey(_))
+        ));
+        assert!(matches!(
+            CryptoVault::validate_raw_key("   "),
+            Err(VaultError::MissingMasterKey)
         ));
     }
 }

@@ -5,6 +5,7 @@ use laravel::inertia::{self, Inertia, Page};
 use laravel::numeric::Decimal;
 use laravel::prelude::*;
 use laravel::rate_limit::{self, Limit};
+use laravel::time::ToSpan;
 use laravel::validation::{Valid, ValidRequest, Validate, invalid};
 use serde::Deserialize;
 
@@ -12,6 +13,7 @@ use crate::http::handlers::dashboard;
 use crate::models::{User, UserTradingProfile};
 
 const MAX_LOGIN_ATTEMPTS_PER_MINUTE: u32 = 5;
+const MAX_LOGIN_ATTEMPTS_PER_EMAIL_WINDOW: u32 = 20;
 
 #[derive(Debug, Deserialize, Validate)]
 #[validate(anyone)]
@@ -53,12 +55,16 @@ pub async fn show_register() -> Page {
 pub async fn login(auth: Auth<User>, input: ValidRequest<LoginRequest>) -> laravel::Result<Redirect> {
     let client_ip = input.request().ip();
     let throttle_key = format!("login:{}|{}", input.email, client_ip);
+    let email_throttle_key = format!("login_email:{}", input.email);
     let limit = Limit::per_minute(MAX_LOGIN_ATTEMPTS_PER_MINUTE);
+    let email_limit = Limit::per(MAX_LOGIN_ATTEMPTS_PER_EMAIL_WINDOW, 15.minutes());
 
     rate_limit::check(&throttle_key, limit).await??;
+    rate_limit::check(&email_throttle_key, email_limit).await??;
 
     let Some(user) = auth.validate(&input.email, &input.password).await? else {
         rate_limit::hit(&throttle_key, limit).await?;
+        rate_limit::hit(&email_throttle_key, email_limit).await?;
         invalid!(email => "These credentials do not match our records.");
     };
 
@@ -67,6 +73,7 @@ pub async fn login(auth: Auth<User>, input: ValidRequest<LoginRequest>) -> larav
     }
 
     rate_limit::clear(&throttle_key).await?;
+    rate_limit::clear(&email_throttle_key).await?;
     auth.login(&user).remember(input.remember).await?;
 
     Ok(Redirect::intended(dashboard::index, ()))
