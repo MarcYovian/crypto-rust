@@ -169,13 +169,6 @@ paths:
             responses:
                 '200': { description: OK }
 
-    /api/version:
-        get:
-            tags: [Health]
-            summary: Framework version metadata
-            responses:
-                '200': { description: 'JSON object containing laravel framework version' }
-
     /api/v1/health/live:
         get:
             tags: [Health]

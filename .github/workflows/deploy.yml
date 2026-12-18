@@ -33,7 +33,7 @@ jobs:
             image_ref: ${{ steps.meta.outputs.image_ref }}
             image_latest: ${{ steps.meta.outputs.image_latest }}
         steps:
-            - uses: actions/checkout@v4
+            - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
             - name: Compute image tags
               id: meta
@@ -44,17 +44,17 @@ jobs:
                   echo "image_latest=${REGISTRY}/${REPO_LOWER}:latest" >> "$GITHUB_OUTPUT"
 
             - name: Set up Docker Buildx
-              uses: docker/setup-buildx-action@v3
+              uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
             - name: Log in to GHCR
-              uses: docker/login-action@v3
+              uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
               with:
                   registry: ${{ env.REGISTRY }}
                   username: ${{ github.actor }}
                   password: ${{ secrets.GITHUB_TOKEN }}
 
             - name: Build and push production image
-              uses: docker/build-push-action@v6
+              uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
               with:
                   context: .
                   file: ./Dockerfile
@@ -74,14 +74,14 @@ jobs:
         environment: production
         steps:
             - name: Connect to Tailscale
-              uses: tailscale/github-action@v4
+              uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4
               with:
                   oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
                   oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
                   tags: tag:ci
 
             - name: Load SSH deploy key
-              uses: webfactory/ssh-agent@v0.9.0
+              uses: webfactory/ssh-agent@dc588b651fe13675774614f8e6a936a468676387 # v0.9.0
               with:
                   ssh-private-key: ${{ secrets.HOMELAB_SSH_KEY }}
 
@@ -106,7 +106,8 @@ jobs:
                       "APP_DIR='${APP_DIR}' APP_IMAGE='${APP_IMAGE}' RUN_INSTRUMENTS_SYNC='${RUN_INSTRUMENTS_SYNC}' SKIP_AUTOPILOT='${SKIP_AUTOPILOT}' bash -s" <<'REMOTE_EOF'
                   set -euo pipefail
 
-                  eval cd "${APP_DIR}"
+                  APP_DIR="${APP_DIR/#\~/$HOME}"
+                  cd -- "${APP_DIR}"
 
                   cleanup() {
                       docker logout ghcr.io >/dev/null 2>&1 || true

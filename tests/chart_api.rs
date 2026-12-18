@@ -1877,3 +1877,43 @@ async fn trades_api_filters_by_instrument_batch_loads_sorted_targets_and_enforce
 
     Ok(())
 }
+
+#[tokio::test]
+async fn streaming_cap_and_idle_pruning_enforce_bounds_safely() -> laravel::Result<()> {
+    let app = app::testing::configure()
+        .with_env("MAX_STREAMING_INSTRUMENTS", "1")
+        .create();
+
+    app.scope(async || {
+        // Turn off seeded streaming instruments so we control the exact active count.
+        laravel::db::query!("UPDATE instruments SET is_streaming = FALSE")
+            .update()
+            .await?;
+
+        let inst_a = Instrument::factory().binance().create().await?;
+        let inst_b = Instrument::factory().binance().create().await?;
+
+        // First activation succeeds (active becomes 1 == cap).
+        let activated_a = app::actions::candles::activate_instrument_streaming(inst_a.id).await?;
+        assert!(activated_a);
+        assert!(Instrument::find_or_fail(inst_a.id).await?.is_streaming);
+
+        // Second activation is blocked by cap = 1.
+        let activated_b = app::actions::candles::activate_instrument_streaming(inst_b.id).await?;
+        assert!(!activated_b);
+        assert!(!Instrument::find_or_fail(inst_b.id).await?.is_streaming);
+
+        // Prune idle streaming instruments (inst_a has no active trades, alerts, watchlist items, or view key).
+        let pruned = app::actions::candles::prune_idle_streaming_instruments().await?;
+        assert!(pruned >= 1);
+        assert!(!Instrument::find_or_fail(inst_a.id).await?.is_streaming);
+
+        // Now inst_b can be activated since active count dropped below cap.
+        let activated_b_after = app::actions::candles::activate_instrument_streaming(inst_b.id).await?;
+        assert!(activated_b_after);
+        assert!(Instrument::find_or_fail(inst_b.id).await?.is_streaming);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}

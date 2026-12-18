@@ -19,7 +19,7 @@ jobs:
         runs-on: ubuntu-latest
         services:
             postgres:
-                image: timescale/timescaledb:latest-pg17
+                image: timescale/timescaledb:2.32.3-pg17
                 env:
                     POSTGRES_PASSWORD: password
                     POSTGRES_DB: crypto_rust
@@ -47,19 +47,19 @@ jobs:
             REDIS_URL: redis://127.0.0.1:6379
             BINANCE_FAPI_URL: ''
         steps:
-            - uses: actions/checkout@v4
+            - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
             - name: Install native build dependencies
               run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpq-dev libssl-dev pkg-config
 
-            - uses: dtolnay/rust-toolchain@stable
+            - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
               with:
                   components: rustfmt, clippy
 
             - name: Check formatting
               run: cargo fmt --check
 
-            - uses: Swatinem/rust-cache@v2
+            - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
               with:
                   cache-on-failure: true
 
@@ -73,9 +73,9 @@ jobs:
         name: Frontend
         runs-on: ubuntu-latest
         steps:
-            - uses: actions/checkout@v4
+            - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-            - uses: actions/setup-node@v4
+            - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
               with:
                   node-version: 22
                   cache: npm
@@ -96,28 +96,27 @@ jobs:
         name: Security
         runs-on: ubuntu-latest
         steps:
-            - uses: actions/checkout@v4
+            - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
               with:
                   fetch-depth: 0
 
             - name: Secret scan (gitleaks)
-              uses: gitleaks/gitleaks-action@v2
+              uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
               env:
                   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
             - name: Audit Rust dependencies
-              uses: rustsec/audit-check@v2
+              uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2
               with:
                   token: ${{ secrets.GITHUB_TOKEN }}
 
-            - uses: actions/setup-node@v4
+            - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
               with:
                   node-version: 22
                   cache: npm
 
             - name: Audit npm dependencies
-              # Gate on critical CVEs; vgpu@0.6.0 transitively pulls a dev-only MCP SDK high advisory with no non-breaking fix.
-              run: npm audit --audit-level=critical
+              run: npm audit --audit-level=high
 
     e2e:
         name: E2E
@@ -125,7 +124,7 @@ jobs:
         runs-on: ubuntu-24.04
         services:
             postgres:
-                image: timescale/timescaledb:latest-pg17
+                image: timescale/timescaledb:2.32.3-pg17
                 env:
                     POSTGRES_PASSWORD: password
                     POSTGRES_DB: crypto_rust
@@ -170,18 +169,18 @@ jobs:
             EXCHANGE_CONNECTOR_DRIVER: mock
             BINANCE_FAPI_URL: ''
         steps:
-            - uses: actions/checkout@v4
+            - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
             - name: Install native build dependencies
               run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpq-dev libssl-dev pkg-config
 
-            - uses: dtolnay/rust-toolchain@stable
+            - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-            - uses: Swatinem/rust-cache@v2
+            - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
               with:
                   cache-on-failure: true
 
-            - uses: actions/setup-node@v4
+            - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
               with:
                   node-version: 22
                   cache: npm
@@ -247,7 +246,7 @@ jobs:
 
             - name: Upload Playwright report
               if: ${{ !cancelled() }}
-              uses: actions/upload-artifact@v4
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
               with:
                   name: playwright-report
                   path: playwright-report/

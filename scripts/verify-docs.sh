@@ -76,7 +76,7 @@ route_re = re.compile(r'route\.(get|post|put|patch|delete)\(\s*"([^"]+)"')
 missing = []
 found = 0
 for method, path in route_re.findall(api_rs):
-    full_path = f"/api{path}" if path == "/version" else f"/api/v1{path}"
+    full_path = f"/api/v1{path}"
     found += 1
     if f"  {full_path}:" not in openapi_text:
         missing.append(f"{method.upper()} {full_path}")

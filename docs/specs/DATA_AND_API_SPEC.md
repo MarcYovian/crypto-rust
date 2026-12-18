@@ -1188,7 +1188,7 @@ Setiap request HTTP diberi `trace_id` UUIDv4 (dari header `X-Request-Id`/`X-Trac
 | Kategori | Method & Path | Auth | Ringkasan Kontrak & Status |
 | :--- | :--- | :--- | :--- |
 | **Health** `[DONE]` | `GET /up` | Public | Probe bawaan Laravel Rust (`src/app.rs`). |
-| `[DONE]` | `GET /api/v1/health/live`, `/api/v1/health/ready` (plus `GET /up`, `GET /api/version`) | Public | Cek liveness & readiness (PostgreSQL 17/TimescaleDB, Redis 7). |
+| `[DONE]` | `GET /api/v1/health/live`, `/api/v1/health/ready` (plus `GET /up`) | Public | Cek liveness & readiness (PostgreSQL 17/TimescaleDB, Redis 7). |
 | **Webhook** `[DONE]` | `POST /api/v1/webhooks/telegram` | `X-Telegram-Bot-Api-Secret-Token` | Validasi secret constant-time, replay guard Redis `update_id`, proses `/start <token>`, `/unlink`, dan notifikasi dasar. |
 | **Users & Vault** `[DONE]` | `GET /api/v1/users/me` | Session + CSRF | Mengembalikan `user`, `telegram_identity` (nullable), `trading_profile`, serta daftar `exchange_accounts` (`api_key_masked`, status circuit breaker). |
 | `[DONE]` | `PUT /api/v1/users/profile`, `PUT /api/v1/users/password` | Session + CSRF | Update nama/email profil user dan rotasi password akun web. |
